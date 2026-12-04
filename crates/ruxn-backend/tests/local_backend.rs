@@ -176,3 +176,76 @@ async fn local_backend_discovers_providers_and_reaps_ttl() {
     assert!(logged.contains("off win-11"));
     assert!(logged.contains("remove win-11 --yes"));
 }
+
+#[tokio::test]
+async fn relay_fields_flow_to_stream_token_and_remoteman_ctl_connect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let rm_state = root.join("rm-state");
+    std::fs::create_dir_all(&rm_state).unwrap();
+    let hosts_json = root.join("hosts.json");
+    std::fs::write(
+        &hosts_json,
+        r#"{"hosts":[{"id":"wan-box","name":"WAN Box","addr":"127.0.0.1:1","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relay":"127.0.0.1:3478","relay_token":"s3cr3t"}]}"#,
+    )
+    .unwrap();
+
+    let ctl_log = root.join("ctl-stdin.log");
+    let fake_ctl = root.join("remoteman-ctl");
+    std::fs::write(
+        &fake_ctl,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  echo "$line" >> "{log}"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{{"id":%s,"ok":true,"connected":true}}\n' "${{id:-1}}"
+done
+"#,
+            log = ctl_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_ctl).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_ctl, perms).unwrap();
+
+    let backend = LocalBackend::with_providers(
+        GuesthouseProvider::with_paths(None, None),
+        RemotemanProvider::with_paths(rm_state, hosts_json),
+        Some(fake_ctl),
+        Duration::from_secs(60),
+    );
+
+    let tok = backend
+        .stream_token(
+            "wan-box",
+            StreamTokenRequest {
+                mode: StreamMode::Control,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok.relay_url.as_deref(), Some("127.0.0.1:3478"));
+    assert!(tok.remoteman_uri.contains("&relay=127.0.0.1%3A3478"));
+    assert!(!tok.remoteman_uri.contains("s3cr3t"));
+
+    let _ = backend
+        .input(
+            "wan-box",
+            ruxn_api::InputRequest {
+                coord_space: ruxn_api::CoordSpace::Normalized,
+                actions: vec![ruxn_api::InputAction::WaitMs { ms: 1 }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let logged = std::fs::read_to_string(&ctl_log).unwrap();
+    let first_line = logged.lines().next().unwrap();
+    let val: serde_json::Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(val["op"], "connect");
+    assert_eq!(val["relay"], "127.0.0.1:3478");
+    assert_eq!(val["relay_token"], "s3cr3t");
+}

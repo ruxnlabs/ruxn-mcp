@@ -166,6 +166,8 @@ impl LocalBackend {
                     fingerprint: h.fingerprint,
                     state_dir: h.state_dir,
                     placement: h.placement,
+                    relay: h.relay,
+                    relay_token: h.relay_token,
                 },
             ));
         }
@@ -372,12 +374,14 @@ impl Backend for LocalBackend {
             fingerprint: ep.fingerprint.clone(),
             placement: ep.placement,
             state_dir: ep.state_dir,
+            relay: ep.relay.clone(),
+            relay_token: None,
         };
         Ok(StreamTokenResponse {
             mode: req.mode,
             remoteman_uri: host.remoteman_uri(),
             fingerprint: ep.fingerprint,
-            relay_url: None,
+            relay_url: ep.relay,
             token: None,
             expires_at: None,
         })

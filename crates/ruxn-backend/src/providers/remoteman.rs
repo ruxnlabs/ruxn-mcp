@@ -15,6 +15,8 @@ pub struct RemotemanHost {
     pub fingerprint: Option<String>,
     pub placement: Option<String>,
     pub state_dir: Option<PathBuf>,
+    pub relay: Option<String>,
+    pub relay_token: Option<String>,
 }
 
 impl RemotemanHost {
@@ -40,12 +42,19 @@ impl RemotemanHost {
     pub fn remoteman_uri(&self) -> String {
         let name = url_encode(&self.name);
         let addr = url_encode(&self.addr);
-        match &self.fingerprint {
+        let mut uri = match &self.fingerprint {
             Some(fp) if !fp.is_empty() => {
                 format!("remoteman://pair?v=0&name={name}&addr={addr}&fp={fp}")
             }
             _ => format!("remoteman://pair?v=0&name={name}&addr={addr}"),
+        };
+        if let Some(relay) = &self.relay
+            && !relay.is_empty()
+        {
+            uri.push_str("&relay=");
+            uri.push_str(&url_encode(relay));
         }
+        uri
     }
 }
 
@@ -124,6 +133,8 @@ impl RemotemanProvider {
                     fingerprint: fp,
                     placement: (!c.placement.is_empty()).then_some(c.placement),
                     state_dir: Some(self.state_dir.clone()),
+                    relay: None,
+                    relay_token: None,
                 }
             })
             .collect()
@@ -152,6 +163,8 @@ impl RemotemanProvider {
                     fingerprint: None,
                     placement: None,
                     state_dir: Some(self.state_dir.clone()),
+                    relay: None,
+                    relay_token: None,
                 });
                 continue;
             }
@@ -197,6 +210,10 @@ impl RemotemanProvider {
             os: Option<String>,
             #[serde(default)]
             placement: Option<String>,
+            #[serde(default)]
+            relay: Option<String>,
+            #[serde(default)]
+            relay_token: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -229,6 +246,8 @@ impl RemotemanProvider {
                     fingerprint: fp,
                     placement: e.placement,
                     state_dir: Some(self.state_dir.clone()),
+                    relay: e.relay.filter(|s| !s.trim().is_empty()),
+                    relay_token: e.relay_token.filter(|s| !s.trim().is_empty()),
                 }
             })
             .collect()
