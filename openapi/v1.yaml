@@ -1,0 +1,551 @@
+openapi: 3.1.0
+info:
+  title: ruxn Fleet & Target Control API
+  version: v1
+  description: Canonical v1 HTTP/JSON contract shared by ruxn-mcp and ruxn-fleet.
+  license:
+    name: MIT OR Apache-2.0
+paths:
+  /v1/capabilities:
+    get:
+      summary: Query API version and supported capabilities
+      responses:
+        "200":
+          description: Capabilities
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CapabilitiesResponse"
+  /v1/targets:
+    get:
+      summary: List all targets (VMs and physical remoteman hosts)
+      responses:
+        "200":
+          description: List of targets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Target"
+    post:
+      summary: Create a throwaway or cloned target
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTargetRequest"
+      responses:
+        "201":
+          description: Created target
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Target"
+        "501":
+          $ref: "#/components/responses/NotSupported"
+  /v1/targets/{id}:
+    delete:
+      summary: Delete a target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/targets/{id}/start:
+    post:
+      summary: Start a target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Power state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PowerResponse"
+  /v1/targets/{id}/stop:
+    post:
+      summary: Gracefully shut down a target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Power state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PowerResponse"
+  /v1/targets/{id}/off:
+    post:
+      summary: Force power off a target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Power state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PowerResponse"
+  /v1/targets/{id}/reset:
+    post:
+      summary: Hard reset a target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Power state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PowerResponse"
+  /v1/targets/{id}/snapshots:
+    get:
+      summary: List target snapshots
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      responses:
+        "200":
+          description: Snapshots
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SnapshotInfo"
+    post:
+      summary: Create a snapshot
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSnapshotRequest"
+      responses:
+        "201":
+          description: Snapshot created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotInfo"
+  /v1/targets/{id}/snapshots/{name}/restore:
+    post:
+      summary: Restore a named snapshot
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Restored
+  /v1/targets/{id}/screenshot:
+    get:
+      summary: Capture raw binary screenshot (JPEG/WebP/PNG)
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [jpeg, webp, png]
+            default: jpeg
+        - name: quality
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 80
+        - name: max_width
+          in: query
+          schema:
+            type: integer
+            minimum: 64
+            maximum: 8192
+            default: 1280
+      responses:
+        "200":
+          description: Raw binary image frame
+          headers:
+            X-Display-Width:
+              schema:
+                type: integer
+            X-Display-Height:
+              schema:
+                type: integer
+            X-Frame-Number:
+              schema:
+                type: integer
+            X-Capture-Us:
+              schema:
+                type: integer
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+  /v1/targets/{id}/input:
+    post:
+      summary: Execute a batch of input actions
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InputRequest"
+      responses:
+        "200":
+          description: Dispatched count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InputResponse"
+  /v1/targets/{id}/step:
+    post:
+      summary: Atomic input batch + optional settle + raw binary post-action screenshot
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StepRequest"
+      responses:
+        "200":
+          description: Raw binary post-action screenshot
+          headers:
+            X-Display-Width:
+              schema:
+                type: integer
+            X-Display-Height:
+              schema:
+                type: integer
+            X-Frame-Number:
+              schema:
+                type: integer
+            X-Capture-Us:
+              schema:
+                type: integer
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+  /v1/targets/{id}/resize:
+    post:
+      summary: Resize target virtual display
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResizeRequest"
+      responses:
+        "200":
+          description: Actual display size
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResizeResponse"
+  /v1/targets/{id}/clipboard:
+    post:
+      summary: Set target clipboard text
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClipboardRequest"
+      responses:
+        "204":
+          description: Clipboard updated
+  /v1/targets/{id}/stream-token:
+    post:
+      summary: Mint human takeover / watch remoteman URI and optional relay token
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StreamTokenRequest"
+      responses:
+        "200":
+          description: Stream takeover credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamTokenResponse"
+  /v1/gpu-share:
+    get:
+      summary: Query GPU utilization and VRAM share across running VMs
+      responses:
+        "200":
+          description: GPU share report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GpuShareResponse"
+components:
+  parameters:
+    TargetId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    NotFound:
+      description: Target or resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
+    NotSupported:
+      description: Feature not supported by this backend
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
+  schemas:
+    CapabilitiesResponse:
+      type: object
+      required: [version, features]
+      properties:
+        version: { type: string }
+        features:
+          type: array
+          items: { type: string }
+    DisplayInfo:
+      type: object
+      required: [width, height]
+      properties:
+        width: { type: integer }
+        height: { type: integer }
+        scale: { type: number, default: 1.0 }
+        refresh: { type: integer, default: 60 }
+    GpuShareSummary:
+      type: object
+      required: [card]
+      properties:
+        card: { type: string }
+        gpu_percent: { type: number }
+        vram_used_mib: { type: integer }
+        vram_total_mib: { type: integer }
+    Target:
+      type: object
+      required: [id, name, kind, state, capabilities]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [windows, linux, android, host] }
+        state: { type: string, enum: [running, off, starting, stopping, online, unknown] }
+        os: { type: string }
+        display: { $ref: "#/components/schemas/DisplayInfo" }
+        capabilities:
+          type: array
+          items: { type: string }
+        gpu_share: { $ref: "#/components/schemas/GpuShareSummary" }
+    CreateTargetRequest:
+      type: object
+      required: [from]
+      properties:
+        from: { type: string }
+        name: { type: string }
+        throwaway: { type: boolean, default: true }
+        delete_on_stop: { type: boolean, default: true }
+        ttl_seconds: { type: integer }
+        cores: { type: integer }
+        ram_gib: { type: integer }
+        vram_gib: { type: integer }
+        display: { $ref: "#/components/schemas/DisplayInfo" }
+        network_policy: { type: object }
+        warm_pool: { type: string }
+        relay_token: { type: string }
+    PowerResponse:
+      type: object
+      required: [target_id, action, state]
+      properties:
+        target_id: { type: string }
+        action: { type: string, enum: [start, stop, off, reset] }
+        state: { type: string }
+        message: { type: string }
+    SnapshotInfo:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        tag: { type: string }
+        created_at: { type: string }
+        automatic: { type: boolean }
+    CreateSnapshotRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    InputRequest:
+      type: object
+      required: [actions]
+      properties:
+        coord_space: { type: string, enum: [pixels, normalized], default: pixels }
+        actions:
+          type: array
+          maxItems: 64
+          items: { type: object }
+    InputResponse:
+      type: object
+      required: [dispatched]
+      properties:
+        dispatched: { type: integer }
+    StepRequest:
+      type: object
+      required: [actions]
+      properties:
+        coord_space: { type: string, enum: [pixels, normalized], default: pixels }
+        actions:
+          type: array
+          maxItems: 64
+          items: { type: object }
+        settle_ms: { type: integer, minimum: 0, maximum: 10000 }
+        screenshot:
+          type: object
+          properties:
+            format: { type: string, enum: [jpeg, webp, png], default: jpeg }
+            quality: { type: integer, minimum: 1, maximum: 100 }
+            max_width: { type: integer, minimum: 64, maximum: 8192 }
+    ResizeRequest:
+      type: object
+      required: [width, height]
+      properties:
+        width: { type: integer }
+        height: { type: integer }
+        scale: { type: number }
+        refresh: { type: integer }
+    ResizeResponse:
+      type: object
+      required: [width, height]
+      properties:
+        width: { type: integer }
+        height: { type: integer }
+    ClipboardRequest:
+      type: object
+      required: [text]
+      properties:
+        op: { type: string, enum: [set], default: set }
+        text: { type: string }
+    StreamTokenRequest:
+      type: object
+      properties:
+        mode: { type: string, enum: [watch, control], default: watch }
+    StreamTokenResponse:
+      type: object
+      required: [mode, remoteman_uri]
+      properties:
+        mode: { type: string, enum: [watch, control] }
+        remoteman_uri: { type: string }
+        fingerprint: { type: string }
+        relay_url: { type: string }
+        token: { type: string }
+        expires_at: { type: string }
+    GpuShareResponse:
+      type: object
+      required: [cards]
+      properties:
+        cards:
+          type: array
+          items:
+            type: object
+            required: [name, whole_card, machines]
+            properties:
+              name: { type: string }
+              note: { type: string }
+              whole_card: { type: string }
+              machines:
+                type: array
+                items:
+                  type: object
+                  required: [name, summary]
+                  properties:
+                    name: { type: string }
+                    summary: { type: string }
+        raw_text: { type: string }
+    ApiErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }

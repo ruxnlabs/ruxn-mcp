@@ -1,0 +1,13 @@
+[package]
+name = "ruxn-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = true
+description = "Shared v1 HTTP/JSON contract types and validation for ruxn-mcp and ruxn-fleet"
+
+[dependencies]
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

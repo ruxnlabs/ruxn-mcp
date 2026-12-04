@@ -1,0 +1,391 @@
+//! Display observation and input transport abstraction (`DisplayTransport` + `RemotemanCtlTransport`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use ruxn_api::{
+    ClipboardRequest, ImageFormat, InputRequest, InputResponse, MAX_SCREENSHOT_BYTES,
+    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+use crate::{BackendError, BackendResult};
+
+const DEFAULT_IDLE_EVICT: Duration = Duration::from_secs(300);
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct DisplayEndpoint {
+    pub addr: String,
+    pub fingerprint: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub placement: Option<String>,
+}
+
+#[async_trait]
+pub trait DisplayTransport: Send + Sync {
+    async fn screenshot(&self, params: ScreenshotParams) -> BackendResult<ScreenshotData>;
+    async fn input(&self, req: InputRequest) -> BackendResult<InputResponse>;
+    async fn resize(&self, req: ResizeRequest) -> BackendResult<ResizeResponse>;
+    async fn clipboard(&self, req: ClipboardRequest) -> BackendResult<()>;
+    async fn status(&self) -> BackendResult<Value>;
+    async fn close(&self);
+}
+
+struct ChildProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: AtomicU64,
+    last_used: Instant,
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+pub struct RemotemanCtlTransport {
+    ctl_bin: PathBuf,
+    endpoint: DisplayEndpoint,
+    proc: Mutex<Option<ChildProcess>>,
+}
+
+impl RemotemanCtlTransport {
+    pub fn new(ctl_bin: PathBuf, endpoint: DisplayEndpoint) -> Self {
+        Self {
+            ctl_bin,
+            endpoint,
+            proc: Mutex::new(None),
+        }
+    }
+
+    async fn call(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
+        let mut guard = self.proc.lock().await;
+        if guard.is_none() {
+            let spawned = spawn_and_connect(&self.ctl_bin, &self.endpoint).await?;
+            *guard = Some(spawned);
+        }
+        let child = guard.as_mut().unwrap();
+        let res = send_rpc(child, op, &mut payload).await;
+        match res {
+            Ok(v) => {
+                child.last_used = Instant::now();
+                Ok(v)
+            }
+            Err(err) => {
+                // Drop broken child process so next request reconnects cleanly.
+                *guard = None;
+                Err(err)
+            }
+        }
+    }
+
+    async fn is_idle_expired(&self, ttl: Duration) -> bool {
+        let guard = self.proc.lock().await;
+        guard.as_ref().is_some_and(|c| c.last_used.elapsed() > ttl)
+    }
+}
+
+async fn spawn_and_connect(ctl_bin: &Path, ep: &DisplayEndpoint) -> BackendResult<ChildProcess> {
+    let mut cmd = Command::new(ctl_bin);
+    if let Some(state_dir) = &ep.state_dir {
+        cmd.arg("--state").arg(state_dir);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BackendError::Transport(format!("spawn {}: {e}", ctl_bin.display())))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| BackendError::Transport("missing stdin pipe".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BackendError::Transport("missing stdout pipe".into()))?;
+
+    let mut proc = ChildProcess {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        next_id: AtomicU64::new(1),
+        last_used: Instant::now(),
+    };
+    let mut connect_payload = json!({
+        "addr": ep.addr,
+        "width": 1280,
+        "height": 800,
+        "scale": 1.0,
+        "refresh": 60,
+        "placement": ep.placement.as_deref().unwrap_or("extend"),
+    });
+    if let Some(fp) = &ep.fingerprint {
+        connect_payload["fingerprint"] = Value::String(fp.clone());
+    }
+    send_rpc(&mut proc, "connect", &mut connect_payload).await?;
+    Ok(proc)
+}
+
+async fn send_rpc(child: &mut ChildProcess, op: &str, payload: &mut Value) -> BackendResult<Value> {
+    let id = child.next_id.fetch_add(1, Ordering::Relaxed);
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| BackendError::InvalidInput("rpc payload must be object".into()))?;
+    obj.insert("id".into(), json!(id));
+    obj.insert("op".into(), json!(op));
+    let mut line = serde_json::to_vec(payload)
+        .map_err(|e| BackendError::Transport(format!("serialize rpc: {e}")))?;
+    line.push(b'\n');
+
+    tokio::time::timeout(RPC_TIMEOUT, async {
+        child.stdin.write_all(&line).await?;
+        child.stdin.flush().await
+    })
+    .await
+    .map_err(|_| BackendError::Timeout(format!("remoteman-ctl '{op}' write timed out")))?
+    .map_err(|e| BackendError::Transport(format!("write to remoteman-ctl: {e}")))?;
+
+    let mut resp_line = String::new();
+    let n = tokio::time::timeout(RPC_TIMEOUT, child.stdout.read_line(&mut resp_line))
+        .await
+        .map_err(|_| BackendError::Timeout(format!("remoteman-ctl '{op}' timed out")))?
+        .map_err(|e| BackendError::Transport(format!("read from remoteman-ctl: {e}")))?;
+    if n == 0 {
+        return Err(BackendError::Transport(
+            "remoteman-ctl closed stdout unexpectedly".into(),
+        ));
+    }
+    let val: Value = serde_json::from_str(&resp_line)
+        .map_err(|e| BackendError::Transport(format!("bad json from remoteman-ctl: {e}")))?;
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = val.get("code").and_then(Value::as_str).unwrap_or("error");
+        let msg = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown remoteman-ctl error");
+        return Err(match code {
+            "pairing_required" => BackendError::Conflict(msg.to_owned()),
+            "timeout" => BackendError::Timeout(msg.to_owned()),
+            "invalid_argument" => BackendError::InvalidInput(msg.to_owned()),
+            _ => BackendError::Transport(format!("{code}: {msg}")),
+        });
+    }
+    Ok(val)
+}
+
+#[async_trait]
+impl DisplayTransport for RemotemanCtlTransport {
+    async fn screenshot(&self, params: ScreenshotParams) -> BackendResult<ScreenshotData> {
+        // `remoteman-ctl` outputs jpeg or png; treat webp request on local as jpeg fallback.
+        let ctl_fmt = match params.format {
+            ImageFormat::Png => ImageFormat::Png,
+            ImageFormat::Jpeg | ImageFormat::Webp => ImageFormat::Jpeg,
+        };
+        let tmp_path = std::env::temp_dir().join(format!(
+            "ruxn-mcp-shot-{}.{}",
+            uuid::Uuid::new_v4(),
+            ctl_fmt.as_str()
+        ));
+        let payload = json!({
+            "format": ctl_fmt.as_str(),
+            "quality": params.quality.unwrap_or(80),
+            "max_width": params.max_width.unwrap_or(1280),
+            "out_path": tmp_path.to_string_lossy(),
+        });
+        let res = self.call("screenshot", payload).await;
+        let bytes_res = tokio::fs::read(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let val = res?;
+        let bytes = bytes_res
+            .map_err(|e| BackendError::Transport(format!("read screenshot temp file: {e}")))?;
+        if bytes.len() > MAX_SCREENSHOT_BYTES {
+            return Err(BackendError::Transport(format!(
+                "screenshot {} bytes exceeds {MAX_SCREENSHOT_BYTES} limit",
+                bytes.len()
+            )));
+        }
+        Ok(ScreenshotData {
+            bytes,
+            format: ctl_fmt,
+            width: val.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+            height: val.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+            frame_number: val
+                .get("frame_number")
+                .and_then(Value::as_u64)
+                .map(|n| n as u32),
+            capture_us: val.get("capture_us").and_then(Value::as_u64),
+        })
+    }
+
+    async fn input(&self, req: InputRequest) -> BackendResult<InputResponse> {
+        let payload = serde_json::to_value(&req)
+            .map_err(|e| BackendError::InvalidInput(format!("serialize input: {e}")))?;
+        let val = self.call("input", payload).await?;
+        let dispatched = val.get("dispatched").and_then(Value::as_u64).unwrap_or(0) as usize;
+        Ok(InputResponse { dispatched })
+    }
+
+    async fn resize(&self, req: ResizeRequest) -> BackendResult<ResizeResponse> {
+        let payload = serde_json::to_value(&req)
+            .map_err(|e| BackendError::InvalidInput(format!("serialize resize: {e}")))?;
+        let val = self.call("resize", payload).await?;
+        Ok(ResizeResponse {
+            width: val
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(req.width as u64) as u32,
+            height: val
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(req.height as u64) as u32,
+        })
+    }
+
+    async fn clipboard(&self, req: ClipboardRequest) -> BackendResult<()> {
+        let payload = json!({
+            "action": req.op,
+            "text": req.text,
+        });
+        let _ = self.call("clipboard", payload).await?;
+        Ok(())
+    }
+
+    async fn status(&self) -> BackendResult<Value> {
+        self.call("status", json!({})).await
+    }
+
+    async fn close(&self) {
+        let mut guard = self.proc.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = send_rpc(&mut child, "disconnect", &mut json!({})).await;
+        }
+    }
+}
+
+/// Pool of persistent `DisplayTransport` instances keyed by target ID with idle eviction.
+pub struct TransportPool {
+    ctl_bin: Option<PathBuf>,
+    entries: Mutex<HashMap<String, Arc<RemotemanCtlTransport>>>,
+    idle_ttl: Duration,
+}
+
+impl TransportPool {
+    pub fn new(ctl_bin: Option<PathBuf>) -> Self {
+        Self {
+            ctl_bin,
+            entries: Mutex::new(HashMap::new()),
+            idle_ttl: DEFAULT_IDLE_EVICT,
+        }
+    }
+
+    pub fn ctl_bin(&self) -> Option<&Path> {
+        self.ctl_bin.as_deref()
+    }
+
+    pub async fn get_or_create(
+        &self,
+        target_id: &str,
+        endpoint: DisplayEndpoint,
+    ) -> BackendResult<Arc<dyn DisplayTransport>> {
+        let ctl = self.ctl_bin.as_ref().ok_or_else(|| {
+            BackendError::NotSupported(
+                "remoteman-ctl binary not found (set REMOTEMAN_CTL_BIN or install on PATH)".into(),
+            )
+        })?;
+        let mut guard = self.entries.lock().await;
+        if let Some(existing) = guard.get(target_id) {
+            return Ok(existing.clone());
+        }
+        let transport = Arc::new(RemotemanCtlTransport::new(ctl.clone(), endpoint));
+        guard.insert(target_id.to_owned(), transport.clone());
+        Ok(transport)
+    }
+
+    pub async fn evict(&self, target_id: &str) {
+        let removed = self.entries.lock().await.remove(target_id);
+        if let Some(t) = removed {
+            t.close().await;
+        }
+    }
+
+    pub async fn reap_idle(&self) {
+        let candidates: Vec<(String, Arc<RemotemanCtlTransport>)> = {
+            self.entries
+                .lock()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        for (id, t) in candidates {
+            if t.is_idle_expired(self.idle_ttl).await {
+                self.evict(&id).await;
+            }
+        }
+    }
+}
+
+pub fn discover_remoteman_ctl() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("REMOTEMAN_CTL_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(found) = which_in_path("remoteman-ctl") {
+        return Some(found);
+    }
+    if let Some(rm) = which_in_path("remoteman")
+        && let Some(dir) = rm.parent()
+    {
+        let sibling = dir.join(bin_name("remoteman-ctl"));
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    for rel in [
+        ".local/bin/remoteman-ctl",
+        ".cache/remoteman-ctl/target/release/remoteman-ctl",
+        ".cache/remoteman-ctl/target/debug/remoteman-ctl",
+    ] {
+        let candidate = home.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn which_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let file_name = bin_name(name);
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn bin_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_owned()
+    }
+}
