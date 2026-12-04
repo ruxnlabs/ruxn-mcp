@@ -187,7 +187,7 @@ async fn relay_fields_flow_to_stream_token_and_remoteman_ctl_connect() {
     let hosts_json = root.join("hosts.json");
     std::fs::write(
         &hosts_json,
-        r#"{"hosts":[{"id":"wan-box","name":"WAN Box","addr":"127.0.0.1:1","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relay":"127.0.0.1:3478","relay_token":"s3cr3t"}]}"#,
+        r#"{"hosts":[{"id":"wan-box","name":"WAN Box","addr":"127.0.0.1:1","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relay":"127.0.0.1:3478","relay_token":"s3cr3t","relay_tls":"127.0.0.1:4443","relay_tls_fp":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#,
     )
     .unwrap();
 
@@ -248,4 +248,9 @@ done
     assert_eq!(val["op"], "connect");
     assert_eq!(val["relay"], "127.0.0.1:3478");
     assert_eq!(val["relay_token"], "s3cr3t");
+    assert_eq!(val["relay_tls"], "127.0.0.1:4443");
+    assert_eq!(
+        val["relay_tls_fp"],
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
 }

@@ -17,6 +17,8 @@ pub struct RemotemanHost {
     pub state_dir: Option<PathBuf>,
     pub relay: Option<String>,
     pub relay_token: Option<String>,
+    pub relay_tls: Option<String>,
+    pub relay_tls_fp: Option<String>,
 }
 
 impl RemotemanHost {
@@ -135,6 +137,8 @@ impl RemotemanProvider {
                     state_dir: Some(self.state_dir.clone()),
                     relay: None,
                     relay_token: None,
+                    relay_tls: None,
+                    relay_tls_fp: None,
                 }
             })
             .collect()
@@ -165,6 +169,8 @@ impl RemotemanProvider {
                     state_dir: Some(self.state_dir.clone()),
                     relay: None,
                     relay_token: None,
+                    relay_tls: None,
+                    relay_tls_fp: None,
                 });
                 continue;
             }
@@ -214,6 +220,10 @@ impl RemotemanProvider {
             relay: Option<String>,
             #[serde(default)]
             relay_token: Option<String>,
+            #[serde(default)]
+            relay_tls: Option<String>,
+            #[serde(default)]
+            relay_tls_fp: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -248,6 +258,8 @@ impl RemotemanProvider {
                     state_dir: Some(self.state_dir.clone()),
                     relay: e.relay.filter(|s| !s.trim().is_empty()),
                     relay_token: e.relay_token.filter(|s| !s.trim().is_empty()),
+                    relay_tls: e.relay_tls.filter(|s| !s.trim().is_empty()),
+                    relay_tls_fp: e.relay_tls_fp.filter(|s| !s.trim().is_empty()),
                 }
             })
             .collect()
