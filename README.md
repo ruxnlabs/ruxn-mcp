@@ -51,7 +51,7 @@ remoteman-ctl --pair HOST:7791
 
 Approve the pairing code shown on stderr in the host's remoteman app (or pass `--totp CODE` if the host enforces TOTP). The host's certificate fingerprint is stored in your remoteman state directory for future connections.
 
-You can also list standalone hosts in `~/.config/ruxn-mcp/hosts.json`:
+You can also list standalone hosts in `~/.config/ruxn-mcp/hosts.json` (with optional `"relay"` and `"relay_token"` fields when connecting through `remoteman-relay`):
 
 ```json
 {

@@ -28,6 +28,8 @@ pub struct DisplayEndpoint {
     pub fingerprint: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub placement: Option<String>,
+    pub relay: Option<String>,
+    pub relay_token: Option<String>,
 }
 
 #[async_trait]
@@ -134,6 +136,12 @@ async fn spawn_and_connect(ctl_bin: &Path, ep: &DisplayEndpoint) -> BackendResul
     });
     if let Some(fp) = &ep.fingerprint {
         connect_payload["fingerprint"] = Value::String(fp.clone());
+    }
+    if let Some(relay) = &ep.relay {
+        connect_payload["relay"] = Value::String(relay.clone());
+    }
+    if let Some(token) = &ep.relay_token {
+        connect_payload["relay_token"] = Value::String(token.clone());
     }
     send_rpc(&mut proc, "connect", &mut connect_payload).await?;
     Ok(proc)

@@ -108,6 +108,8 @@ pub fn parse_list_output(
                 fingerprint: m.remote_view_fingerprint.clone(),
                 state_dir: None,
                 placement: Some("mirror".into()),
+                relay: None,
+                relay_token: None,
             })
         });
         results.push((
