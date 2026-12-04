@@ -110,6 +110,8 @@ pub fn parse_list_output(
                 placement: Some("mirror".into()),
                 relay: None,
                 relay_token: None,
+                relay_tls: None,
+                relay_tls_fp: None,
             })
         });
         results.push((

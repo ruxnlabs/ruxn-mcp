@@ -168,6 +168,8 @@ impl LocalBackend {
                     placement: h.placement,
                     relay: h.relay,
                     relay_token: h.relay_token,
+                    relay_tls: h.relay_tls,
+                    relay_tls_fp: h.relay_tls_fp,
                 },
             ));
         }
@@ -376,6 +378,8 @@ impl Backend for LocalBackend {
             state_dir: ep.state_dir,
             relay: ep.relay.clone(),
             relay_token: None,
+            relay_tls: ep.relay_tls,
+            relay_tls_fp: ep.relay_tls_fp,
         };
         Ok(StreamTokenResponse {
             mode: req.mode,

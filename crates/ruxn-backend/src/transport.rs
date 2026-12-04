@@ -30,6 +30,8 @@ pub struct DisplayEndpoint {
     pub placement: Option<String>,
     pub relay: Option<String>,
     pub relay_token: Option<String>,
+    pub relay_tls: Option<String>,
+    pub relay_tls_fp: Option<String>,
 }
 
 #[async_trait]
@@ -142,6 +144,12 @@ async fn spawn_and_connect(ctl_bin: &Path, ep: &DisplayEndpoint) -> BackendResul
     }
     if let Some(token) = &ep.relay_token {
         connect_payload["relay_token"] = Value::String(token.clone());
+    }
+    if let Some(relay_tls) = &ep.relay_tls {
+        connect_payload["relay_tls"] = Value::String(relay_tls.clone());
+    }
+    if let Some(relay_tls_fp) = &ep.relay_tls_fp {
+        connect_payload["relay_tls_fp"] = Value::String(relay_tls_fp.clone());
     }
     send_rpc(&mut proc, "connect", &mut connect_payload).await?;
     Ok(proc)

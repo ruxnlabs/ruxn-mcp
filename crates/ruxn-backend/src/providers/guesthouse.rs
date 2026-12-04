@@ -93,6 +93,8 @@ impl GuesthouseProvider {
                     placement: Some("mirror".into()),
                     relay: None,
                     relay_token: None,
+                    relay_tls: None,
+                    relay_tls_fp: None,
                 };
                 out.push((
                     Target {
