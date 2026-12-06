@@ -16,8 +16,17 @@ pub struct GuesthouseMachineMeta {
     pub id: String,
     pub name: String,
     pub kind: TargetKind,
+    pub allow_mcp: bool,
     pub remote_view_port: Option<u16>,
     pub remote_view_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuesthouseTargetEntry {
+    pub target: Target,
+    pub endpoint: Option<DisplayEndpoint>,
+    pub allow_mcp: bool,
+    pub supports_local_screen: bool,
 }
 
 pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> {
@@ -27,6 +36,8 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         name: String,
         #[serde(default)]
         kind: String,
+        #[serde(default)]
+        allow_mcp: bool,
         #[serde(default)]
         allow_remote_view: bool,
         #[serde(default)]
@@ -69,9 +80,92 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
             m.name
         },
         kind,
+        allow_mcp: m.allow_mcp,
         remote_view_port: rv_port,
         remote_view_fingerprint: fp,
     })
+}
+
+pub fn parse_list_json_output(
+    out: &str,
+    meta_map: &BTreeMap<String, GuesthouseMachineMeta>,
+) -> Option<Vec<GuesthouseTargetEntry>> {
+    #[derive(Deserialize)]
+    struct RemoteViewJson {
+        port: Option<u16>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        name: String,
+        #[serde(default)]
+        os: String,
+        #[serde(default)]
+        running: bool,
+        #[serde(default)]
+        allow_mcp: bool,
+        #[serde(default)]
+        remote_view: Option<RemoteViewJson>,
+    }
+
+    let trimmed = out.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let rows: Vec<Row> = serde_json::from_str(trimmed).ok()?;
+    let entries = rows
+        .into_iter()
+        .map(|row| {
+            let meta = meta_map.get(&row.id);
+            let kind = match row.os.to_ascii_lowercase().as_str() {
+                "windows" => TargetKind::Windows,
+                "android" => TargetKind::Android,
+                "host" => TargetKind::Host,
+                _ => TargetKind::Linux,
+            };
+            let port = row
+                .remote_view
+                .and_then(|rv| rv.port)
+                .or_else(|| meta.and_then(|m| m.remote_view_port));
+            let endpoint = port.map(|p| DisplayEndpoint {
+                addr: format!("127.0.0.1:{p}"),
+                fingerprint: meta.and_then(|m| m.remote_view_fingerprint.clone()),
+                state_dir: None,
+                placement: Some("mirror".into()),
+                relay: None,
+                relay_token: None,
+                relay_tls: None,
+                relay_tls_fp: None,
+            });
+            let state = if row.running {
+                TargetState::Running
+            } else {
+                TargetState::Off
+            };
+            let target = Target {
+                id: row.id,
+                name: row.name,
+                kind,
+                state,
+                os: Some(kind_os(kind).into()),
+                display: None,
+                capabilities: vec![
+                    "lifecycle".into(),
+                    "throwaway".into(),
+                    "snapshots".into(),
+                    "gpu_share".into(),
+                ],
+                gpu_share: None,
+            };
+            GuesthouseTargetEntry {
+                target,
+                endpoint,
+                allow_mcp: row.allow_mcp || meta.is_some_and(|m| m.allow_mcp),
+                supports_local_screen: true,
+            }
+        })
+        .collect();
+    Some(entries)
 }
 
 pub fn parse_list_output(

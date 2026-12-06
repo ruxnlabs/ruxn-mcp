@@ -17,7 +17,11 @@ use ruxn_api::{
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::local_reaper::{reap_once, spawn_reaper};
+use crate::local_screen::{LocalScreenEndpoint, LocalScreenPool};
 use crate::providers::guesthouse::GuesthouseProvider;
+use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
+use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
 use crate::providers::remoteman::{RemotemanHost, RemotemanProvider};
 use crate::transport::{DisplayEndpoint, DisplayTransport, TransportPool, discover_remoteman_ctl};
 use crate::{Backend, BackendError, BackendResult, ProviderStatus};
@@ -26,7 +30,9 @@ const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct LocalBackend {
     guesthouse: GuesthouseProvider,
+    guesthouse_win: WindowsGuesthouseProvider,
     remoteman: RemotemanProvider,
+    local_pool: Arc<LocalScreenPool>,
     pool: Arc<TransportPool>,
     ttl_deadlines: Arc<Mutex<HashMap<String, Instant>>>,
     reaper_interval: Duration,
@@ -45,8 +51,9 @@ impl Drop for LocalBackend {
 
 impl LocalBackend {
     pub fn discover() -> Self {
-        Self::with_providers(
+        Self::with_all_providers(
             GuesthouseProvider::discover(),
+            WindowsGuesthouseProvider::discover(),
             RemotemanProvider::discover(),
             discover_remoteman_ctl(),
             DEFAULT_REAPER_INTERVAL,
@@ -59,17 +66,36 @@ impl LocalBackend {
         ctl_bin: Option<PathBuf>,
         reaper_interval: Duration,
     ) -> Self {
+        Self::with_all_providers(
+            guesthouse,
+            WindowsGuesthouseProvider::discover(),
+            remoteman,
+            ctl_bin,
+            reaper_interval,
+        )
+    }
+
+    pub fn with_all_providers(
+        guesthouse: GuesthouseProvider,
+        guesthouse_win: WindowsGuesthouseProvider,
+        remoteman: RemotemanProvider,
+        ctl_bin: Option<PathBuf>,
+        reaper_interval: Duration,
+    ) -> Self {
         let backend = Self {
             guesthouse,
+            guesthouse_win,
             remoteman,
+            local_pool: Arc::new(LocalScreenPool::new()),
             pool: Arc::new(TransportPool::new(ctl_bin)),
             ttl_deadlines: Arc::new(Mutex::new(HashMap::new())),
             reaper_interval,
             reaper_task: Mutex::new(None),
         };
         if let Ok(mut guard) = backend.reaper_task.try_lock() {
-            *guard = Self::try_spawn_reaper(
+            *guard = spawn_reaper(
                 backend.guesthouse.clone(),
+                backend.local_pool.clone(),
                 backend.pool.clone(),
                 backend.ttl_deadlines.clone(),
                 reaper_interval,
@@ -78,42 +104,12 @@ impl LocalBackend {
         backend
     }
 
-    fn try_spawn_reaper(
-        guesthouse: GuesthouseProvider,
-        pool: Arc<TransportPool>,
-        deadlines: Arc<Mutex<HashMap<String, Instant>>>,
-        interval: Duration,
-    ) -> Option<JoinHandle<()>> {
-        tokio::runtime::Handle::try_current().ok().map(|_| {
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    pool.reap_idle().await;
-                    let now = Instant::now();
-                    let expired: Vec<String> = {
-                        let guard = deadlines.lock().await;
-                        guard
-                            .iter()
-                            .filter(|(_, dl)| **dl <= now)
-                            .map(|(id, _)| id.clone())
-                            .collect()
-                    };
-                    for id in expired {
-                        pool.evict(&id).await;
-                        let _ = guesthouse.power(&id, PowerAction::Off).await;
-                        let _ = guesthouse.delete_target(&id).await;
-                        deadlines.lock().await.remove(&id);
-                    }
-                }
-            })
-        })
-    }
-
     async fn ensure_reaper(&self) {
         let mut guard = self.reaper_task.lock().await;
         if guard.is_none() {
-            *guard = Self::try_spawn_reaper(
+            *guard = spawn_reaper(
                 self.guesthouse.clone(),
+                self.local_pool.clone(),
                 self.pool.clone(),
                 self.ttl_deadlines.clone(),
                 self.reaper_interval,
@@ -123,35 +119,37 @@ impl LocalBackend {
 
     /// Runs a single TTL reaper pass immediately (useful for deterministic tests).
     pub async fn reap_expired_now(&self) {
-        let now = Instant::now();
-        let expired: Vec<String> = {
-            let guard = self.ttl_deadlines.lock().await;
-            guard
-                .iter()
-                .filter(|(_, dl)| **dl <= now)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        for id in expired {
-            self.pool.evict(&id).await;
-            let _ = self.guesthouse.power(&id, PowerAction::Off).await;
-            let _ = self.guesthouse.delete_target(&id).await;
-            self.ttl_deadlines.lock().await.remove(&id);
+        reap_once(
+            &self.guesthouse,
+            &self.local_pool,
+            &self.pool,
+            &self.ttl_deadlines,
+        )
+        .await;
+    }
+
+    async fn gather_guesthouse_vms(&self) -> BackendResult<(Vec<GuesthouseTargetEntry>, bool)> {
+        if let Ok(entries) = self.guesthouse_win.list_all_targets().await {
+            return Ok((entries, true));
         }
+        Ok((self.guesthouse.list_all_targets().await?, false))
     }
 
     async fn resolve_display(&self, id: &str) -> BackendResult<(String, DisplayEndpoint)> {
         validate_identifier("target", id)?;
-        let vm_list = self.guesthouse.list_targets().await?;
-        for (target, ep_opt) in vm_list {
-            if target.id == id || target.name == id {
-                let ep = ep_opt.ok_or_else(|| {
+        let (entries, _) = self.gather_guesthouse_vms().await?;
+        for entry in entries {
+            if entry.target.id == id || entry.target.name == id {
+                if !entry.allow_mcp {
+                    return Err(mcp_disabled_error(&entry.target.name));
+                }
+                let ep = entry.endpoint.ok_or_else(|| {
                     BackendError::NotSupported(format!(
                         "VM '{}' does not have remote view enabled",
-                        target.name
+                        entry.target.name
                     ))
                 })?;
-                return Ok((target.name, ep));
+                return Ok((entry.target.name, ep));
             }
         }
         let hosts = self.remoteman.list_hosts();
@@ -159,33 +157,68 @@ impl LocalBackend {
             .into_iter()
             .find(|h| h.id == id || h.name == id || h.addr == id)
         {
-            return Ok((
-                h.name,
-                DisplayEndpoint {
-                    addr: h.addr,
-                    fingerprint: h.fingerprint,
-                    state_dir: h.state_dir,
-                    placement: h.placement,
-                    relay: h.relay,
-                    relay_token: h.relay_token,
-                    relay_tls: h.relay_tls,
-                    relay_tls_fp: h.relay_tls_fp,
-                },
-            ));
+            let ep = h.to_display_endpoint();
+            return Ok((h.name, ep));
         }
         Err(BackendError::NotFound(format!("target '{id}' not found")))
     }
 
     async fn transport_for(&self, id: &str) -> BackendResult<Arc<dyn DisplayTransport>> {
+        validate_identifier("target", id)?;
+        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
+        if let Some(entry) = entries
+            .into_iter()
+            .find(|e| e.target.id == id || e.target.name == id)
+        {
+            if !entry.allow_mcp {
+                return Err(mcp_disabled_error(&entry.target.name));
+            }
+            if entry.supports_local_screen {
+                let local_ep = if via_windows {
+                    Some(LocalScreenEndpoint::WindowsPipe {
+                        machine_name: entry.target.name.clone(),
+                        provider: self.guesthouse_win.clone(),
+                    })
+                } else {
+                    self.guesthouse
+                        .vm_bin
+                        .clone()
+                        .map(|vm_bin| LocalScreenEndpoint::Subprocess {
+                            vm_bin,
+                            machine_id: entry.target.id.clone(),
+                        })
+                };
+                if let Some(ep) = local_ep {
+                    match self.local_pool.get_or_create(&entry.target.id, ep).await {
+                        Ok(t) => return Ok(t),
+                        Err(BackendError::NotSupported(_)) if entry.endpoint.is_some() => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            let endpoint = entry.endpoint.ok_or_else(|| {
+                BackendError::NotSupported(format!(
+                    "VM '{}' has neither local mcp-screen nor remote view enabled",
+                    entry.target.name
+                ))
+            })?;
+            return self.pool.get_or_create(id, endpoint).await;
+        }
         let (_, endpoint) = self.resolve_display(id).await?;
         self.pool.get_or_create(id, endpoint).await
     }
 
-    async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<String> {
+    async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<(String, bool)> {
         validate_identifier("target", id)?;
-        let vms = self.guesthouse.list_targets().await?;
-        if let Some((t, _)) = vms.into_iter().find(|(t, _)| t.id == id || t.name == id) {
-            return Ok(t.id);
+        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
+        if let Some(entry) = entries
+            .into_iter()
+            .find(|e| e.target.id == id || e.target.name == id)
+        {
+            if !entry.allow_mcp {
+                return Err(mcp_disabled_error(&entry.target.name));
+            }
+            return Ok((entry.target.id, via_windows));
         }
         if self
             .remoteman
@@ -201,26 +234,34 @@ impl LocalBackend {
     }
 }
 
+fn mcp_disabled_error(name: &str) -> BackendError {
+    BackendError::Conflict(format!(
+        "MCP control is disabled for VM '{name}'. Enable \"Allow MCP control\" in Guesthouse."
+    ))
+}
+
 #[async_trait]
 impl Backend for LocalBackend {
     async fn capabilities(&self) -> BackendResult<CapabilitiesResponse> {
         let mut features = Vec::new();
-        if self.guesthouse.has_lifecycle() {
+        if self.guesthouse.has_lifecycle() || self.guesthouse_win.is_available().await {
             features.extend([
                 "lifecycle".to_owned(),
                 "throwaway".to_owned(),
                 "snapshots".to_owned(),
                 "gpu_share".to_owned(),
-            ]);
-        }
-        if self.pool.ctl_bin().is_some() {
-            features.extend([
                 "observe".to_owned(),
                 "input".to_owned(),
                 "resize".to_owned(),
                 "clipboard".to_owned(),
-                "stream_token".to_owned(),
             ]);
+        }
+        if self.pool.ctl_bin().is_some() {
+            for cap in ["observe", "input", "resize", "clipboard", "stream_token"] {
+                if !features.iter().any(|c| c == cap) {
+                    features.push(cap.to_owned());
+                }
+            }
         }
         Ok(CapabilitiesResponse {
             version: ruxn_api::API_VERSION.to_owned(),
@@ -231,13 +272,21 @@ impl Backend for LocalBackend {
     async fn list_targets(&self) -> BackendResult<Vec<Target>> {
         let mut targets = Vec::new();
         let has_ctl = self.pool.ctl_bin().is_some();
-        for (mut vm, ep) in self.guesthouse.list_targets().await? {
-            if ep.is_some() && has_ctl {
-                for cap in ["observe", "input", "resize", "clipboard", "stream_token"] {
+        let (entries, _) = self.gather_guesthouse_vms().await?;
+        for entry in entries.into_iter().filter(|e| e.allow_mcp) {
+            let mut vm = entry.target;
+            if entry.supports_local_screen || (entry.endpoint.is_some() && has_ctl) {
+                for cap in ["observe", "input", "resize", "clipboard"] {
                     if !vm.capabilities.iter().any(|c| c == cap) {
                         vm.capabilities.push(cap.to_owned());
                     }
                 }
+            }
+            if entry.endpoint.is_some()
+                && has_ctl
+                && !vm.capabilities.iter().any(|c| c == "stream_token")
+            {
+                vm.capabilities.push("stream_token".to_owned());
             }
             targets.push(vm);
         }
@@ -278,17 +327,27 @@ impl Backend for LocalBackend {
     }
 
     async fn power_target(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
-        let vm_id = self.resolve_guesthouse_id(id).await?;
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
         if matches!(action, PowerAction::Stop | PowerAction::Off) {
+            self.local_pool.evict(id).await;
+            self.local_pool.evict(&vm_id).await;
             self.pool.evict(id).await;
             self.pool.evict(&vm_id).await;
         }
-        self.guesthouse.power(&vm_id, action).await
+        if via_windows {
+            self.guesthouse_win.power(&vm_id, action).await
+        } else {
+            self.guesthouse.power(&vm_id, action).await
+        }
     }
 
     async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
-        let vm_id = self.resolve_guesthouse_id(id).await?;
-        self.guesthouse.list_snapshots(&vm_id).await
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        if via_windows {
+            self.guesthouse_win.list_snapshots(&vm_id).await
+        } else {
+            self.guesthouse.list_snapshots(&vm_id).await
+        }
     }
 
     async fn create_snapshot(
@@ -297,21 +356,35 @@ impl Backend for LocalBackend {
         req: CreateSnapshotRequest,
     ) -> BackendResult<SnapshotInfo> {
         validate_snapshot_request(&req)?;
-        let vm_id = self.resolve_guesthouse_id(id).await?;
-        self.guesthouse.create_snapshot(&vm_id, &req).await
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        if via_windows {
+            self.guesthouse_win.create_snapshot(&vm_id, &req).await
+        } else {
+            self.guesthouse.create_snapshot(&vm_id, &req).await
+        }
     }
 
     async fn restore_snapshot(&self, id: &str, snapshot: &str) -> BackendResult<()> {
-        let vm_id = self.resolve_guesthouse_id(id).await?;
-        self.guesthouse.restore_snapshot(&vm_id, snapshot).await
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        if via_windows {
+            self.guesthouse_win.restore_snapshot(&vm_id, snapshot).await
+        } else {
+            self.guesthouse.restore_snapshot(&vm_id, snapshot).await
+        }
     }
 
     async fn delete_target(&self, id: &str) -> BackendResult<()> {
-        let vm_id = self.resolve_guesthouse_id(id).await?;
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        self.local_pool.evict(id).await;
+        self.local_pool.evict(&vm_id).await;
         self.pool.evict(id).await;
         self.pool.evict(&vm_id).await;
         self.ttl_deadlines.lock().await.remove(&vm_id);
-        self.guesthouse.delete_target(&vm_id).await
+        if via_windows {
+            self.guesthouse_win.delete_target(&vm_id).await
+        } else {
+            self.guesthouse.delete_target(&vm_id).await
+        }
     }
 
     async fn screenshot(
@@ -368,24 +441,14 @@ impl Backend for LocalBackend {
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse> {
         let (name, ep) = self.resolve_display(id).await?;
-        let host = RemotemanHost {
-            id: id.to_owned(),
-            name,
-            addr: ep.addr,
-            os: None,
-            fingerprint: ep.fingerprint.clone(),
-            placement: ep.placement,
-            state_dir: ep.state_dir,
-            relay: ep.relay.clone(),
-            relay_token: None,
-            relay_tls: ep.relay_tls,
-            relay_tls_fp: ep.relay_tls_fp,
-        };
+        let fingerprint = ep.fingerprint.clone();
+        let relay_url = ep.relay.clone();
+        let host = RemotemanHost::from_display_endpoint(id, name, ep);
         Ok(StreamTokenResponse {
             mode: req.mode,
             remoteman_uri: host.remoteman_uri(),
-            fingerprint: ep.fingerprint,
-            relay_url: ep.relay,
+            fingerprint,
+            relay_url,
             token: None,
             expires_at: None,
         })
@@ -397,14 +460,27 @@ impl Backend for LocalBackend {
 
     async fn status_summary(&self) -> ProviderStatus {
         let remoteman_hosts = self.remoteman.list_hosts().len();
-        let guesthouse_machines = self.guesthouse.discover_metadata().len();
+        let (guesthouse_vm, guesthouse_machines) =
+            if let Ok(entries) = self.guesthouse_win.list_all_targets().await {
+                let allowed = entries.iter().filter(|e| e.allow_mcp).count();
+                (
+                    Some(format!("pipe:{}", self.guesthouse_win.pipe_label())),
+                    allowed,
+                )
+            } else {
+                let meta = self.guesthouse.discover_metadata();
+                let allowed = meta.values().filter(|m| m.allow_mcp).count();
+                (
+                    self.guesthouse
+                        .vm_bin
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    allowed,
+                )
+            };
         ProviderStatus {
             backend_name: "local".into(),
-            guesthouse_vm: self
-                .guesthouse
-                .vm_bin
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            guesthouse_vm,
             remoteman_ctl: self.pool.ctl_bin().map(|p| p.display().to_string()),
             remoteman_hosts,
             guesthouse_machines,

@@ -191,15 +191,62 @@ async fn send_rpc(child: &mut ChildProcess, op: &str, payload: &mut Value) -> Ba
         let msg = val
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("unknown remoteman-ctl error");
-        return Err(match code {
-            "pairing_required" => BackendError::Conflict(msg.to_owned()),
-            "timeout" => BackendError::Timeout(msg.to_owned()),
-            "invalid_argument" => BackendError::InvalidInput(msg.to_owned()),
-            _ => BackendError::Transport(format!("{code}: {msg}")),
-        });
+            .unwrap_or("unknown rpc error");
+        return Err(map_rpc_error(code, msg));
     }
     Ok(val)
+}
+
+pub(crate) fn map_rpc_error(code: &str, msg: &str) -> BackendError {
+    match code {
+        "pairing_required" => BackendError::Conflict(msg.to_owned()),
+        "timeout" => BackendError::Timeout(msg.to_owned()),
+        "invalid_argument" => BackendError::InvalidInput(msg.to_owned()),
+        "unsupported" | "not_supported" => BackendError::NotSupported(msg.to_owned()),
+        _ => BackendError::Transport(format!("{code}: {msg}")),
+    }
+}
+
+pub(crate) async fn read_screenshot_response(
+    val: Value,
+    ctl_fmt: ImageFormat,
+    bytes_res: Option<std::io::Result<Vec<u8>>>,
+) -> BackendResult<ScreenshotData> {
+    let bytes = if let Some(b64) = val.get("data").and_then(Value::as_str) {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| BackendError::Transport(format!("decode screenshot base64: {e}")))?
+    } else if let Some(res) = bytes_res {
+        res.map_err(|e| BackendError::Transport(format!("read screenshot temp file: {e}")))?
+    } else {
+        return Err(BackendError::Transport(
+            "screenshot response contained neither data nor out_path file".into(),
+        ));
+    };
+    if bytes.len() > MAX_SCREENSHOT_BYTES {
+        return Err(BackendError::Transport(format!(
+            "screenshot {} bytes exceeds {MAX_SCREENSHOT_BYTES} limit",
+            bytes.len()
+        )));
+    }
+    let fmt = match val.get("format").and_then(Value::as_str) {
+        Some("png") => ImageFormat::Png,
+        Some("jpeg") | Some("jpg") => ImageFormat::Jpeg,
+        Some("webp") => ImageFormat::Webp,
+        _ => ctl_fmt,
+    };
+    Ok(ScreenshotData {
+        bytes,
+        format: fmt,
+        width: val.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+        height: val.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        frame_number: val
+            .get("frame_number")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32),
+        capture_us: val.get("capture_us").and_then(Value::as_u64),
+    })
 }
 
 #[async_trait]
@@ -225,25 +272,7 @@ impl DisplayTransport for RemotemanCtlTransport {
         let bytes_res = tokio::fs::read(&tmp_path).await;
         let _ = tokio::fs::remove_file(&tmp_path).await;
         let val = res?;
-        let bytes = bytes_res
-            .map_err(|e| BackendError::Transport(format!("read screenshot temp file: {e}")))?;
-        if bytes.len() > MAX_SCREENSHOT_BYTES {
-            return Err(BackendError::Transport(format!(
-                "screenshot {} bytes exceeds {MAX_SCREENSHOT_BYTES} limit",
-                bytes.len()
-            )));
-        }
-        Ok(ScreenshotData {
-            bytes,
-            format: ctl_fmt,
-            width: val.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-            height: val.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
-            frame_number: val
-                .get("frame_number")
-                .and_then(Value::as_u64)
-                .map(|n| n as u32),
-            capture_us: val.get("capture_us").and_then(Value::as_u64),
-        })
+        read_screenshot_response(val, ctl_fmt, Some(bytes_res)).await
     }
 
     async fn input(&self, req: InputRequest) -> BackendResult<InputResponse> {
@@ -361,6 +390,9 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    if let Some(found) = discover_bundled_binary("remoteman-ctl") {
+        return Some(found);
+    }
     if let Some(found) = which_in_path("remoteman-ctl") {
         return Some(found);
     }
@@ -372,7 +404,18 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
             return Some(sibling);
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    #[cfg(windows)]
+    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(pf)
+            .join("Guesthouse")
+            .join(bin_name("remoteman-ctl"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
     for rel in [
         ".local/bin/remoteman-ctl",
         ".cache/remoteman-ctl/target/release/remoteman-ctl",
@@ -382,6 +425,25 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    None
+}
+
+pub(crate) fn discover_bundled_binary(base: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let file = bin_name(base);
+    let sibling = dir.join(&file);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(helpers) = dir
+        .parent()
+        .map(|contents| contents.join("Helpers").join(&file))
+        && helpers.is_file()
+    {
+        return Some(helpers);
     }
     None
 }
