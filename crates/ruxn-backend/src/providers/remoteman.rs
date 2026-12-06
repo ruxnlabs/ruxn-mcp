@@ -22,6 +22,39 @@ pub struct RemotemanHost {
 }
 
 impl RemotemanHost {
+    pub fn to_display_endpoint(&self) -> crate::transport::DisplayEndpoint {
+        crate::transport::DisplayEndpoint {
+            addr: self.addr.clone(),
+            fingerprint: self.fingerprint.clone(),
+            state_dir: self.state_dir.clone(),
+            placement: self.placement.clone(),
+            relay: self.relay.clone(),
+            relay_token: self.relay_token.clone(),
+            relay_tls: self.relay_tls.clone(),
+            relay_tls_fp: self.relay_tls_fp.clone(),
+        }
+    }
+
+    pub fn from_display_endpoint(
+        id: &str,
+        name: String,
+        ep: crate::transport::DisplayEndpoint,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            name,
+            addr: ep.addr,
+            os: None,
+            fingerprint: ep.fingerprint,
+            placement: ep.placement,
+            state_dir: ep.state_dir,
+            relay: ep.relay,
+            relay_token: None,
+            relay_tls: ep.relay_tls,
+            relay_tls_fp: ep.relay_tls_fp,
+        }
+    }
+
     pub fn to_target(&self) -> Target {
         Target {
             id: self.id.clone(),
@@ -346,6 +379,7 @@ pub fn default_hosts_json_path() -> PathBuf {
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default()
 }

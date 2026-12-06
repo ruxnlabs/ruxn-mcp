@@ -1,12 +1,23 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ruxn_api::{CreateTargetRequest, PowerAction, StreamMode, StreamTokenRequest, TargetKind};
+use async_trait::async_trait;
+#[cfg(unix)]
+use ruxn_api::{CreateTargetRequest, StreamMode, StreamTokenRequest};
+use ruxn_api::{PowerAction, TargetKind, TargetState};
 use ruxn_backend::providers::guesthouse::GuesthouseProvider;
+use ruxn_backend::providers::guesthouse_parse::parse_list_json_output;
+use ruxn_backend::providers::guesthouse_windows::{
+    ControlPipeTransport, WindowsGuesthouseProvider,
+};
 use ruxn_backend::providers::remoteman::RemotemanProvider;
-use ruxn_backend::{Backend, BackendError, LocalBackend};
+use ruxn_backend::{Backend, BackendError, BackendResult, LocalBackend};
 
+#[cfg(unix)]
 fn write_mock_guesthouse_vm(bin: &Path, log_file: &Path) {
     let script = format!(
         r#"#!/bin/sh
@@ -40,6 +51,7 @@ esac
     std::fs::set_permissions(bin, perms).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn local_backend_discovers_providers_and_reaps_ttl() {
     let tmp = tempfile::tempdir().unwrap();
@@ -66,7 +78,7 @@ async fn local_backend_discovers_providers_and_reaps_ttl() {
     std::fs::create_dir_all(machines_dir.join("win-11/remote-view/host")).unwrap();
     std::fs::write(
         machines_dir.join("win-11/machine.json"),
-        r#"{"name":"Windows 11","kind":"windows","allow_remote_view":true,"remote_port":7792}"#,
+        r#"{"name":"Windows 11","kind":"windows","allow_mcp":true,"allow_remote_view":true,"remote_port":7792}"#,
     )
     .unwrap();
     std::fs::write(
@@ -177,6 +189,7 @@ async fn local_backend_discovers_providers_and_reaps_ttl() {
     assert!(logged.contains("remove win-11 --yes"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn relay_fields_flow_to_stream_token_and_remoteman_ctl_connect() {
     let tmp = tempfile::tempdir().unwrap();
@@ -252,5 +265,70 @@ done
     assert_eq!(
         val["relay_tls_fp"],
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+}
+
+struct MockWinControl;
+
+#[async_trait]
+impl ControlPipeTransport for MockWinControl {
+    fn pipe_label(&self) -> String {
+        "mock-win".into()
+    }
+
+    async fn ask(&self, req: serde_json::Value) -> BackendResult<serde_json::Value> {
+        match req["ask"].as_str().unwrap_or("") {
+            "status" => Ok(serde_json::json!({
+                "answer": "status",
+                "protocol": 2,
+                "machines": [
+                    {"name": "win-ok", "system": "windows", "state": "running", "allow_mcp": true},
+                    {"name": "win-off", "system": "windows", "state": "running", "allow_mcp": false}
+                ],
+                "cards": []
+            })),
+            "start" => Ok(serde_json::json!({"answer": "ok"})),
+            _ => Ok(serde_json::json!({"answer": "refused", "reason": "mock refusal"})),
+        }
+    }
+}
+
+#[tokio::test]
+async fn allow_mcp_gates_listing_and_direct_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::with_all_providers(
+        GuesthouseProvider::with_paths(None, None),
+        WindowsGuesthouseProvider::with_transport(Arc::new(MockWinControl)),
+        RemotemanProvider::with_paths(tmp.path().join("rm"), tmp.path().join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    );
+    let targets = backend.list_targets().await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].name, "win-ok");
+    assert!(targets[0].capabilities.iter().any(|c| c == "observe"));
+
+    let denied = backend
+        .power_target("win-off", PowerAction::Start)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, BackendError::Conflict(_)));
+}
+
+#[test]
+fn parses_guesthouse_vm_list_json_with_consent_flags() {
+    let json = r#"[
+        {"id":"ubu","name":"Ubuntu","os":"linux","running":true,"allow_mcp":true,"remote_view":null},
+        {"id":"sec","name":"Secret","os":"windows","running":true,"allow_mcp":false,"remote_view":{"port":7792}}
+    ]"#;
+    let parsed = parse_list_json_output(json, &Default::default()).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed[0].allow_mcp);
+    assert_eq!(parsed[0].target.kind, TargetKind::Linux);
+    assert_eq!(parsed[0].target.state, TargetState::Running);
+    assert!(!parsed[1].allow_mcp);
+    assert_eq!(
+        parsed[1].endpoint.as_ref().map(|e| e.addr.as_str()),
+        Some("127.0.0.1:7792")
     );
 }

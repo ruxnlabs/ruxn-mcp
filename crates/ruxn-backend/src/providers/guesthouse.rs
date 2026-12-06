@@ -10,10 +10,10 @@ use ruxn_api::{
 use tokio::process::Command;
 
 use crate::providers::guesthouse_parse::{
-    GuesthouseMachineMeta, kind_os, parse_list_output, parse_share_output, parse_snapshots_output,
-    read_machine_meta,
+    GuesthouseMachineMeta, GuesthouseTargetEntry, kind_os, parse_list_json_output,
+    parse_list_output, parse_share_output, parse_snapshots_output, read_machine_meta,
 };
-use crate::transport::{DisplayEndpoint, which_in_path};
+use crate::transport::{DisplayEndpoint, discover_bundled_binary, which_in_path};
 use crate::{BackendError, BackendResult};
 
 #[derive(Debug, Clone)]
@@ -64,60 +64,81 @@ impl GuesthouseProvider {
         map
     }
 
-    pub async fn list_targets(&self) -> BackendResult<Vec<(Target, Option<DisplayEndpoint>)>> {
+    pub async fn list_all_targets(&self) -> BackendResult<Vec<GuesthouseTargetEntry>> {
         let meta_map = self.discover_metadata();
         if let Some(bin) = &self.vm_bin {
-            let out = run_cli(bin, &["list"]).await?;
-            let mut targets = parse_list_output(&out, &meta_map);
-            for (t, _) in &mut targets {
-                if !t.capabilities.contains(&"lifecycle".to_owned()) {
-                    t.capabilities.extend([
-                        "lifecycle".into(),
-                        "throwaway".into(),
-                        "snapshots".into(),
-                        "gpu_share".into(),
-                    ]);
-                }
+            if let Ok(json_out) = run_cli(bin, &["list", "--json"]).await
+                && let Some(entries) = parse_list_json_output(&json_out, &meta_map)
+            {
+                return Ok(entries);
             }
-            return Ok(targets);
+            let out = run_cli(bin, &["list"]).await?;
+            let entries = parse_list_output(&out, &meta_map)
+                .into_iter()
+                .map(|(target, endpoint)| {
+                    let allow_mcp = meta_map.get(&target.id).is_some_and(|m| m.allow_mcp);
+                    GuesthouseTargetEntry {
+                        target,
+                        endpoint,
+                        allow_mcp,
+                        supports_local_screen: true,
+                    }
+                })
+                .collect();
+            return Ok(entries);
         }
 
-        // Metadata-only discovery (e.g. macOS Guesthouse app): expose VMs with remote view enabled.
+        // Metadata-only discovery (e.g. older Mac bundle without CLI): expose allowed VMs.
         let mut out = Vec::new();
         for meta in meta_map.into_values() {
-            if let Some(port) = meta.remote_view_port {
-                let endpoint = DisplayEndpoint {
-                    addr: format!("127.0.0.1:{port}"),
-                    fingerprint: meta.remote_view_fingerprint.clone(),
-                    state_dir: None,
-                    placement: Some("mirror".into()),
-                    relay: None,
-                    relay_token: None,
-                    relay_tls: None,
-                    relay_tls_fp: None,
-                };
-                out.push((
-                    Target {
+            let endpoint = meta.remote_view_port.map(|port| DisplayEndpoint {
+                addr: format!("127.0.0.1:{port}"),
+                fingerprint: meta.remote_view_fingerprint.clone(),
+                state_dir: None,
+                placement: Some("mirror".into()),
+                relay: None,
+                relay_token: None,
+                relay_tls: None,
+                relay_tls_fp: None,
+            });
+            if meta.allow_mcp || endpoint.is_some() {
+                let mut caps = Vec::new();
+                if endpoint.is_some() {
+                    caps.extend([
+                        "observe".into(),
+                        "input".into(),
+                        "resize".into(),
+                        "clipboard".into(),
+                        "stream_token".into(),
+                    ]);
+                }
+                out.push(GuesthouseTargetEntry {
+                    target: Target {
                         id: meta.id,
                         name: meta.name,
                         kind: meta.kind,
                         state: TargetState::Unknown,
                         os: Some(kind_os(meta.kind).into()),
                         display: None,
-                        capabilities: vec![
-                            "observe".into(),
-                            "input".into(),
-                            "resize".into(),
-                            "clipboard".into(),
-                            "stream_token".into(),
-                        ],
+                        capabilities: caps,
                         gpu_share: None,
                     },
-                    Some(endpoint),
-                ));
+                    endpoint,
+                    allow_mcp: meta.allow_mcp,
+                    supports_local_screen: false,
+                });
             }
         }
         Ok(out)
+    }
+
+    pub async fn list_targets(&self) -> BackendResult<Vec<(Target, Option<DisplayEndpoint>)>> {
+        let all = self.list_all_targets().await?;
+        Ok(all
+            .into_iter()
+            .filter(|e| e.allow_mcp)
+            .map(|e| (e.target, e.endpoint))
+            .collect())
     }
 
     pub async fn create_throwaway(&self, req: &CreateTargetRequest) -> BackendResult<Target> {
@@ -290,10 +311,15 @@ pub fn discover_guesthouse_vm() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    if let Some(found) = discover_bundled_binary("guesthouse-vm") {
+        return Some(found);
+    }
     if let Some(found) = which_in_path("guesthouse-vm") {
         return Some(found);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
     let candidate = home.join(".local/lib/guesthouse/current/guesthouse-vm");
     candidate.is_file().then_some(candidate)
 }
@@ -302,7 +328,9 @@ fn default_machines_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("GUESTHOUSE_MACHINES_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
     {
         Some(home.join("Library/Application Support/Guesthouse/Machines"))
