@@ -72,17 +72,31 @@ impl ControlPipeTransport for WindowsControlPipe {
 fn blocking_pipe_exchange(pipe_path: &str, request: &Value) -> BackendResult<Value> {
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
 
+    const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_PIPE_BUSY: i32 = 231;
+    // Match Guesthouse service's PIPE_SECURITY (FILE_GENERIC_READ | FILE_WRITE_DATA) without
+    // FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE, which non-elevated callers are denied.
+    const PIPE_ACCESS: u32 = 0x0012_008b;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut file = loop {
-        match OpenOptions::new().read(true).write(true).open(pipe_path) {
+        let mut opts = OpenOptions::new();
+        opts.access_mode(PIPE_ACCESS);
+        match opts.open(pipe_path) {
             Ok(f) => break f,
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                return Err(BackendError::Transport(format!(
+                    "open pipe '{pipe_path}': {err}"
+                )));
+            }
             Err(err)
-                if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+                if (err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    || err.kind() == ErrorKind::NotFound)
+                    && Instant::now() < deadline =>
             {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(30));
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(BackendError::NotFound(format!(
