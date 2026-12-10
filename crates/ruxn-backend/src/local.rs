@@ -23,6 +23,7 @@ use crate::providers::guesthouse::GuesthouseProvider;
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
 use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
 use crate::providers::remoteman::{RemotemanHost, RemotemanProvider};
+use crate::shot_space::ShotSpaces;
 use crate::transport::{DisplayEndpoint, DisplayTransport, TransportPool, discover_remoteman_ctl};
 use crate::{Backend, BackendError, BackendResult, ProviderStatus};
 
@@ -34,6 +35,7 @@ pub struct LocalBackend {
     remoteman: RemotemanProvider,
     local_pool: Arc<LocalScreenPool>,
     pool: Arc<TransportPool>,
+    shots: ShotSpaces,
     ttl_deadlines: Arc<Mutex<HashMap<String, Instant>>>,
     reaper_interval: Duration,
     reaper_task: Mutex<Option<JoinHandle<()>>>,
@@ -88,6 +90,7 @@ impl LocalBackend {
             remoteman,
             local_pool: Arc::new(LocalScreenPool::new()),
             pool: Arc::new(TransportPool::new(ctl_bin)),
+            shots: ShotSpaces::default(),
             ttl_deadlines: Arc::new(Mutex::new(HashMap::new())),
             reaper_interval,
             reaper_task: Mutex::new(None),
@@ -329,6 +332,7 @@ impl Backend for LocalBackend {
     async fn power_target(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
         let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
         if matches!(action, PowerAction::Stop | PowerAction::Off) {
+            self.shots.forget(id).await;
             self.local_pool.evict(id).await;
             self.local_pool.evict(&vm_id).await;
             self.pool.evict(id).await;
@@ -394,29 +398,29 @@ impl Backend for LocalBackend {
     ) -> BackendResult<ScreenshotData> {
         validate_screenshot_params(&params)?;
         let t = self.transport_for(id).await?;
-        t.screenshot(params).await
+        self.shots.screenshot(id, t.as_ref(), params).await
     }
 
     async fn input(&self, id: &str, req: InputRequest) -> BackendResult<InputResponse> {
         validate_input_request(&req)?;
         let t = self.transport_for(id).await?;
-        t.input(req).await
+        self.shots.input(id, t.as_ref(), req).await
     }
 
     async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData> {
         validate_step_request(&req)?;
         let t = self.transport_for(id).await?;
-        t.input(InputRequest {
+        let input = InputRequest {
             coord_space: req.coord_space,
             actions: req.actions,
-        })
-        .await?;
+        };
+        self.shots.input(id, t.as_ref(), input).await?;
         if let Some(ms) = req.settle_ms
             && ms > 0
         {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
-        t.screenshot(req.screenshot).await
+        self.shots.screenshot(id, t.as_ref(), req.screenshot).await
     }
 
     async fn resize(
