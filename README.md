@@ -74,6 +74,8 @@ You can also list standalone hosts in `~/.config/ruxn-mcp/hosts.json` (with opti
 
 `human_takeover` returns a `remoteman://` link to the address a device on the network reaches, with the host's fingerprint, and a `next` line saying what the person must do. A device the host has not paired with is refused until a person opens pairing and accepts it on the host.
 
+`pair_device` does that without the Guesthouse window, on a Linux host whose Guesthouse has `guesthouse-vm mcp-pair`. It opens pairing for a machine whose remote view a person has switched on, and returns the link for the device and a one-time `http://127.0.0.1:PORT/p/...` page. The person opens the link on their device and the page on the computer the machine runs on; the page shows the name the device gives and six digits, which the device shows too, and the person accepts or declines. The model is told only how it ended (`device_waiting`, `paired`, `declined`, `timed_out`, `closed`), never the device's name or the digits. The page answers this computer alone. That keeps the answer out of the conversation; it is no barrier to a program that already runs on that computer.
+
 ## Remote fleet backend
 
 Set `RUXN_ENDPOINT` (and optionally `RUXN_API_KEY`) to route all 10 MCP tools to a `ruxn-fleet` HTTP/JSON v1 server (`openapi/v1.yaml`):

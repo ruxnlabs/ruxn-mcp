@@ -8,13 +8,15 @@ use ruxn_api::{
     StepRequest, StreamMode, StreamTokenRequest, StreamTokenResponse, Target, TargetKind,
     TargetState,
 };
-use ruxn_backend::{Backend, BackendError, BackendResult, ProviderStatus};
+use ruxn_backend::{Backend, BackendError, BackendResult, Pairing, ProviderStatus};
 use ruxn_mcp::mcp::McpServer;
 use serde_json::Value;
 
 #[derive(Default)]
 struct StubBackend {
     typed: std::sync::Mutex<Vec<InputAction>>,
+    /// A program that stands in for `guesthouse-vm mcp-pair`.
+    pairs_with: Option<std::path::PathBuf>,
 }
 
 #[async_trait]
@@ -137,6 +139,10 @@ impl Backend for StubBackend {
         })
     }
 
+    async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
+        Pairing::open(self.pairs_with.as_deref(), id, seconds).await
+    }
+
     async fn status_summary(&self) -> ProviderStatus {
         ProviderStatus {
             backend_name: "stub".into(),
@@ -169,7 +175,7 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 12);
     for expected in [
         "list_targets",
         "create_throwaway",
@@ -182,6 +188,7 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         "human_takeover",
         "gpu_share",
         "secure_input",
+        "pair_device",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -231,8 +238,12 @@ async fn http(port: u16, host: &str, request: &str) -> String {
 }
 
 async fn call(server: &McpServer, arguments: Value) -> Value {
+    call_tool(server, "secure_input", arguments).await
+}
+
+async fn call_tool(server: &McpServer, name: &str, arguments: Value) -> Value {
     let line = serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-        "params": {"name": "secure_input", "arguments": arguments}});
+        "params": {"name": name, "arguments": arguments}});
     let answer = server.handle_line(&line.to_string()).await.unwrap();
     assert_eq!(answer["result"]["isError"], false, "{answer}");
     serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -307,4 +318,101 @@ async fn a_secure_input_is_typed_by_the_person_and_never_shown_to_the_caller() {
     // Used once: the same link types nothing more.
     assert!(http(port, &host, &post).await.starts_with("HTTP/1.1 410"));
     assert_eq!(backend.typed.lock().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+fn stand_in_for_guesthouse() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = std::env::temp_dir().join(format!("ruxn-mcp-pair-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("guesthouse-vm");
+    let script = r#"#!/bin/sh
+echo '{"pairing":true}'
+sleep 1
+echo '{"pairing":false,"pending":{"name":"<b>phone</b>","code":"123 456","fingerprint":"f1","seconds":50}}'
+read word
+case "$word" in accept) how=paired ;; decline) how=declined ;; *) how=asked ;; esac
+echo "{\"pairing\":false,\"closed_reason\":\"$how\"}"
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_device_is_let_in_by_the_person_on_the_page_and_the_caller_learns_only_how_it_ended() {
+    let backend = Arc::new(StubBackend {
+        pairs_with: Some(stand_in_for_guesthouse()),
+        ..StubBackend::default()
+    });
+    let server = McpServer::new(backend);
+    let ask = serde_json::json!({"target_id": "mini"});
+    let opened = call_tool(&server, "pair_device", ask.clone()).await;
+    let id = opened["request_id"].as_str().unwrap();
+    let link = opened["device_link"].as_str().unwrap();
+    assert!(link.starts_with("remoteman://"));
+    let url = opened["approve_url"].as_str().unwrap();
+    let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, path) = rest.split_once('/').unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let get = format!("GET /{path} HTTP/1.1\r\nHost: HOST\r\nConnection: close\r\n\r\n");
+    let post = |body: &str, origin: &str| {
+        format!(
+            "POST /{path} HTTP/1.1\r\nHost: HOST\r\nConnection: close\r\n{origin}\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let wait = |seconds: u64| {
+        let ask = serde_json::json!({"request_id": id, "wait_seconds": seconds});
+        call_tool(&server, "pair_device", ask)
+    };
+
+    // A second ask for the same machine is the same pairing, not another.
+    let again = call_tool(&server, "pair_device", ask).await;
+    assert_eq!(again["request_id"], opened["request_id"]);
+    let page = http(port, &host, &get).await;
+    assert!(
+        page.starts_with("HTTP/1.1 200") && page.contains("Waiting for a device"),
+        "{page}"
+    );
+    assert!(
+        http(port, "evil.example", &get)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+
+    // The device comes. The caller is told that one waits, and nothing a device said of itself.
+    let came = wait(20).await;
+    assert_eq!(came, serde_json::json!({"status": "device_waiting"}));
+    let page = http(port, &host, &get).await;
+    assert!(
+        page.contains("123 456") && page.contains("&lt;b&gt;phone&lt;/b&gt;"),
+        "{page}"
+    );
+
+    // An answer from another site, and one for a device the page did not show, change nothing.
+    let other_site = post("answer=accept&device=f1", "Origin: https://example.com\r\n");
+    assert!(
+        http(port, &host, &other_site)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let other_device = http(port, &host, &post("answer=accept&device=f2", "")).await;
+    assert!(other_device.starts_with("HTTP/1.1 303"), "{other_device}");
+    assert_eq!(
+        wait(0).await,
+        serde_json::json!({"status": "device_waiting"})
+    );
+
+    let accepted = http(port, &host, &post("answer=accept&device=f1", "")).await;
+    assert!(accepted.starts_with("HTTP/1.1 303"), "{accepted}");
+    assert_eq!(wait(5).await, serde_json::json!({"status": "paired"}));
+    let page = http(port, &host, &get).await;
+    assert!(
+        page.contains("was let in") && !page.contains("<form"),
+        "{page}"
+    );
 }

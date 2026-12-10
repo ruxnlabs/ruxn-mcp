@@ -13,7 +13,7 @@ border-radius:8px}input[type=password],input[type=text]{font:inherit;width:100%;
 padding:.6rem;border:1px solid #8e8e93;border-radius:8px}button{font:inherit;padding:.6rem 1.2rem;\
 border-radius:8px;border:1px solid #8e8e93;background:#fff}button.go{background:#0a64d8;color:#fff;\
 border-color:#0a64d8}.why{color:#b3261e}.small{color:#636366;font-size:.9rem}label{display:block;\
-margin:1rem 0 .4rem}";
+margin:1rem 0 .4rem}.code{font-size:2.4rem;letter-spacing:.2rem;font-weight:600}";
 
 /// Only requests that name this server by its loopback address are answered: a page elsewhere
 /// that points a name at 127.0.0.1 gets nothing. Every answer is kept out of caches and frames.
@@ -81,10 +81,16 @@ pub fn escape(text: &str) -> String {
 }
 
 fn document(body: &str) -> String {
+    titled("Type it yourself", "", body)
+}
+
+/// A whole page. `head` is put in as it is, so it must be this program's own text.
+pub fn titled(title: &str, head: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>Type it yourself</title><style>{STYLE}</style></head><body>{body}</body></html>"
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{head}\
+         <title>{}</title><style>{STYLE}</style></head><body>{body}</body></html>",
+        escape(title)
     )
 }
 

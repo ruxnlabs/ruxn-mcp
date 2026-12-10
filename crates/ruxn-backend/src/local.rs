@@ -23,6 +23,7 @@ use crate::providers::guesthouse::GuesthouseProvider;
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
 use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
 use crate::providers::handoff::hand_off;
+use crate::providers::pairing::Pairing;
 use crate::providers::remoteman::RemotemanProvider;
 use crate::shot_space::ShotSpaces;
 use crate::transport::{DisplayEndpoint, DisplayTransport, TransportPool, discover_remoteman_ctl};
@@ -451,6 +452,11 @@ impl Backend for LocalBackend {
 
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
         self.guesthouse.gpu_share().await
+    }
+
+    async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
+        let (name, _) = self.resolve_display(id).await?;
+        Pairing::open(self.guesthouse.vm_bin.as_deref(), &name, seconds).await
     }
 
     async fn status_summary(&self) -> ProviderStatus {

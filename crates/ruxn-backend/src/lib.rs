@@ -20,6 +20,7 @@ use ruxn_api::{
 
 pub use http::HttpFleetBackend;
 pub use local::LocalBackend;
+pub use providers::pairing::{Answer as PairAnswer, PairState, Pairing, Waiting};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
@@ -106,6 +107,13 @@ pub trait Backend: Send + Sync {
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse>;
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse>;
+    /// Opens pairing for a target's remote view and holds it. Only a backend on the computer the
+    /// target runs on can: the answer to a device that asks has to come from a person there.
+    async fn open_pairing(&self, id: &str, _seconds: u64) -> BackendResult<Pairing> {
+        Err(BackendError::NotSupported(format!(
+            "pairing for '{id}' can't be opened from here"
+        )))
+    }
     async fn status_summary(&self) -> ProviderStatus;
 }
 
