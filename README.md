@@ -66,6 +66,14 @@ You can also list standalone hosts in `~/.config/ruxn-mcp/hosts.json` (with opti
 }
 ```
 
+## Passwords and other fields the model must not type
+
+`act` types what the model writes, so a password typed that way has been through the model. `secure_input` is for those fields: with the field focused in the target (a sign-in box, a `sudo` prompt, a UAC prompt that asks for a password), the tool returns a one-time `http://127.0.0.1:PORT/i/...` link. The person opens it on the computer `ruxn-mcp` runs on, sees the target's screen, and types there; the target gets the keystrokes, and the model is told only `entered`, `cancelled` or `expired`. The page answers this computer alone, and the link is spent once used.
+
+## Handing a target to a person
+
+`human_takeover` returns a `remoteman://` link to the address a device on the network reaches, with the host's fingerprint, and a `next` line saying what the person must do. A device the host has not paired with is refused until a person opens pairing and accepts it on the host.
+
 ## Remote fleet backend
 
 Set `RUXN_ENDPOINT` (and optionally `RUXN_API_KEY`) to route all 10 MCP tools to a `ruxn-fleet` HTTP/JSON v1 server (`openapi/v1.yaml`):
