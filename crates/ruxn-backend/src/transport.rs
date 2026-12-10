@@ -24,7 +24,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct DisplayEndpoint {
+    /// How this PC reaches it.
     pub addr: String,
+    /// How a person's device on the network does, when that is another address: what a link
+    /// handed to a person carries.
+    pub lan_addr: Option<String>,
     pub fingerprint: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub placement: Option<String>,

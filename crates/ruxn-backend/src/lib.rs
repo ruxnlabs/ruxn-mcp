@@ -5,6 +5,7 @@ pub mod local;
 mod local_reaper;
 pub mod local_screen;
 pub mod providers;
+mod shot_space;
 pub mod transport;
 
 use std::sync::Arc;

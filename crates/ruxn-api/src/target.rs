@@ -184,4 +184,8 @@ pub struct StreamTokenResponse {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// What the person must do with the link, and what it does not do, in words for whoever
+    /// hands it to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }

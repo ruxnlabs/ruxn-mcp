@@ -521,6 +521,7 @@ components:
         relay_url: { type: string }
         token: { type: string }
         expires_at: { type: string }
+        next: { type: string, description: What the person must do with the link, in words for whoever hands it to them. }
     GpuShareResponse:
       type: object
       required: [cards]

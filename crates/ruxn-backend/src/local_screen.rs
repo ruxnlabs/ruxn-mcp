@@ -59,6 +59,9 @@ pub struct LocalScreenTransport {
     channel: Mutex<Option<RpcChannel>>,
 }
 
+/// How an error begins when the request never left for the helper.
+const NOT_SENT: &str = "write to local-screen";
+
 impl LocalScreenTransport {
     pub fn new(endpoint: LocalScreenEndpoint) -> Self {
         Self {
@@ -84,10 +87,27 @@ impl LocalScreenTransport {
         }
     }
 
-    async fn call(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
+    /// One call to the helper. A helper that has gone (its machine restarted, or it was replaced)
+    /// is started again and asked once more, unless input may already have reached the machine:
+    /// keys typed twice are worse than an error.
+    async fn call(&self, op: &str, payload: Value) -> BackendResult<Value> {
+        match self.call_once(op, payload.clone()).await {
+            Err(BackendError::Transport(why)) if op != "input" || why.starts_with(NOT_SENT) => {
+                tracing::debug!("local-screen '{op}' again after: {why}");
+                self.call_once(op, payload).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_once(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
         self.ensure_connected().await?;
         let mut guard = self.channel.lock().await;
-        let chan = guard.as_mut().unwrap();
+        let Some(chan) = guard.as_mut() else {
+            return Err(BackendError::Transport(format!(
+                "{NOT_SENT}: not connected"
+            )));
+        };
         match send_local_rpc(chan, op, &mut payload).await {
             Ok(v) => {
                 chan.last_used = Instant::now();
@@ -161,9 +181,9 @@ async fn open_named_pipe(pipe_name: &str) -> BackendResult<RpcChannel> {
     #[cfg(not(windows))]
     {
         let _ = pipe_name;
-        return Err(BackendError::NotSupported(
+        Err(BackendError::NotSupported(
             "Windows local screen named pipes are only available on Windows".into(),
-        ));
+        ))
     }
     #[cfg(windows)]
     {
@@ -221,7 +241,7 @@ async fn send_local_rpc(
     })
     .await
     .map_err(|_| BackendError::Timeout(format!("local-screen '{op}' write timed out")))?
-    .map_err(|e| BackendError::Transport(format!("write to local-screen: {e}")))?;
+    .map_err(|e| BackendError::Transport(format!("{NOT_SENT}: {e}")))?;
 
     let mut resp_line = String::new();
     let n = tokio::time::timeout(LOCAL_RPC_TIMEOUT, chan.reader.read_line(&mut resp_line))

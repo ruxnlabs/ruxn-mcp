@@ -17,7 +17,7 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
-    fn text(v: Value) -> Self {
+    pub(crate) fn text(v: Value) -> Self {
         Self {
             content: vec![json!({
                 "type": "text",
@@ -58,7 +58,7 @@ impl ToolResult {
         }
     }
 
-    fn err(msg: impl Into<String>) -> Self {
+    pub(crate) fn err(msg: impl Into<String>) -> Self {
         Self {
             content: vec![json!({
                 "type": "text",
@@ -162,7 +162,7 @@ struct HumanTakeoverArgs {
     mode: StreamMode,
 }
 
-fn schema_json<T: JsonSchema>() -> Value {
+pub(crate) fn schema_json<T: JsonSchema>() -> Value {
     let mut s = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"}));
     if let Some(obj) = s.as_object_mut() {
         obj.remove("$schema");
@@ -194,27 +194,27 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "screenshot",
-            "Capture current display screenshot with exact width and height metadata.",
+            "Capture the target's screen as it is now. The picture is at most 1280 wide unless max_width says otherwise; its width and height are returned with it.",
             schema_json::<ScreenshotArgs>(),
         ),
         tool_def(
             "act",
-            "Execute 1..=64 mouse/keyboard/wait actions, optionally returning a post-action screenshot.",
+            "Execute 1..=64 mouse/keyboard/wait actions, optionally returning a screenshot taken after them. Pixel positions are positions in the last screenshot returned for the target, whatever size it was. Never type a password or other secret here: use secure_input.",
             schema_json::<ActArgs>(),
         ),
         tool_def(
             "resize_display",
-            "Set virtual display resolution (e.g. 1280x800 for VLM loops).",
+            "Set the size of the target's screen (e.g. 1280x800 for VLM loops). The next screenshot shows the new size.",
             schema_json::<ResizeDisplayArgs>(),
         ),
         tool_def(
             "clipboard",
-            "Set the target's clipboard text.",
+            "Set the target's clipboard text. For text the keyboard cannot type (letters outside ASCII), set it here and paste it with the hotkey ctrl+v. Never put a password or other secret here: use secure_input.",
             schema_json::<ClipboardArgs>(),
         ),
         tool_def(
             "human_takeover",
-            "Return a remoteman:// URI and fingerprint/relay token for human watch or control.",
+            "Get a remoteman:// link for a person to watch or take over the target from their own device. Give them the link and what `next` says: a device the machine has not paired with must be accepted by a person on the host first.",
             schema_json::<HumanTakeoverArgs>(),
         ),
         tool_def(
@@ -225,7 +225,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
+pub(crate) fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
     json!({
         "name": name,
         "description": description,
