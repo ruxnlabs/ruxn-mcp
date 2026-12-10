@@ -93,6 +93,12 @@ pub fn parse_list_json_output(
     #[derive(Deserialize)]
     struct RemoteViewJson {
         port: Option<u16>,
+        /// This PC's address on its network, and the guest host's fingerprint: what a link for a
+        /// person's device is made of. A Guesthouse older than these says neither.
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(default)]
+        fingerprint: Option<String>,
     }
     #[derive(Deserialize)]
     struct Row {
@@ -123,13 +129,19 @@ pub fn parse_list_json_output(
                 "host" => TargetKind::Host,
                 _ => TargetKind::Linux,
             };
-            let port = row
+            let (said_port, address, fingerprint) = row
                 .remote_view
-                .and_then(|rv| rv.port)
-                .or_else(|| meta.and_then(|m| m.remote_view_port));
+                .map(|rv| (rv.port, rv.address, rv.fingerprint))
+                .unwrap_or_default();
+            let port = said_port.or_else(|| meta.and_then(|m| m.remote_view_port));
             let endpoint = port.map(|p| DisplayEndpoint {
                 addr: format!("127.0.0.1:{p}"),
-                fingerprint: meta.and_then(|m| m.remote_view_fingerprint.clone()),
+                lan_addr: address.map(|a| match a.contains(':') {
+                    true => format!("[{a}]:{p}"),
+                    false => format!("{a}:{p}"),
+                }),
+                fingerprint: fingerprint
+                    .or_else(|| meta.and_then(|m| m.remote_view_fingerprint.clone())),
                 state_dir: None,
                 placement: Some("mirror".into()),
                 relay: None,
@@ -199,6 +211,7 @@ pub fn parse_list_output(
         let endpoint = meta_map.get(id).and_then(|m| {
             m.remote_view_port.map(|port| DisplayEndpoint {
                 addr: format!("127.0.0.1:{port}"),
+                lan_addr: None,
                 fingerprint: m.remote_view_fingerprint.clone(),
                 state_dir: None,
                 placement: Some("mirror".into()),

@@ -22,7 +22,8 @@ use crate::local_screen::{LocalScreenEndpoint, LocalScreenPool};
 use crate::providers::guesthouse::GuesthouseProvider;
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
 use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
-use crate::providers::remoteman::{RemotemanHost, RemotemanProvider};
+use crate::providers::handoff::hand_off;
+use crate::providers::remoteman::RemotemanProvider;
 use crate::shot_space::ShotSpaces;
 use crate::transport::{DisplayEndpoint, DisplayTransport, TransportPool, discover_remoteman_ctl};
 use crate::{Backend, BackendError, BackendResult, ProviderStatus};
@@ -445,17 +446,7 @@ impl Backend for LocalBackend {
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse> {
         let (name, ep) = self.resolve_display(id).await?;
-        let fingerprint = ep.fingerprint.clone();
-        let relay_url = ep.relay.clone();
-        let host = RemotemanHost::from_display_endpoint(id, name, ep);
-        Ok(StreamTokenResponse {
-            mode: req.mode,
-            remoteman_uri: host.remoteman_uri(),
-            fingerprint,
-            relay_url,
-            token: None,
-            expires_at: None,
-        })
+        Ok(hand_off(id, name, ep, &req))
     }
 
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {

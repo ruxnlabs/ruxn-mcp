@@ -271,6 +271,7 @@ async fn post_stream_token(
         relay_url: Some("https://relay.example".into()),
         token: Some("tok".into()),
         expires_at: None,
+        next: None,
     })
 }
 

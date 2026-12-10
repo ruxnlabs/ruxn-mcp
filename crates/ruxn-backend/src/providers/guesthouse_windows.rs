@@ -370,6 +370,7 @@ fn pipe_machine_to_entry(m: PipeMachine) -> GuesthouseTargetEntry {
         .and(m.remote_port)
         .map(|port| DisplayEndpoint {
             addr: format!("127.0.0.1:{port}"),
+            lan_addr: None,
             fingerprint: None,
             state_dir: None,
             placement: Some("mirror".into()),

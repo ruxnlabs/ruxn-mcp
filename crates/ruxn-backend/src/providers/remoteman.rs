@@ -25,6 +25,7 @@ impl RemotemanHost {
     pub fn to_display_endpoint(&self) -> crate::transport::DisplayEndpoint {
         crate::transport::DisplayEndpoint {
             addr: self.addr.clone(),
+            lan_addr: None,
             fingerprint: self.fingerprint.clone(),
             state_dir: self.state_dir.clone(),
             placement: self.placement.clone(),

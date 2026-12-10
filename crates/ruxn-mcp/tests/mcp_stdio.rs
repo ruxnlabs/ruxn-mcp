@@ -126,6 +126,7 @@ impl Backend for StubBackend {
             relay_url: None,
             token: None,
             expires_at: None,
+            next: None,
         })
     }
 

@@ -93,6 +93,7 @@ impl GuesthouseProvider {
         for meta in meta_map.into_values() {
             let endpoint = meta.remote_view_port.map(|port| DisplayEndpoint {
                 addr: format!("127.0.0.1:{port}"),
+                lan_addr: None,
                 fingerprint: meta.remote_view_fingerprint.clone(),
                 state_dir: None,
                 placement: Some("mirror".into()),

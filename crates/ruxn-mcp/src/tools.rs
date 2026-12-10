@@ -214,7 +214,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "human_takeover",
-            "Return a remoteman:// URI and fingerprint/relay token for human watch or control.",
+            "Get a remoteman:// link for a person to watch or take over the target from their own device. Give them the link and what `next` says: a device the machine has not paired with must be accepted by a person on the host first.",
             schema_json::<HumanTakeoverArgs>(),
         ),
         tool_def(
