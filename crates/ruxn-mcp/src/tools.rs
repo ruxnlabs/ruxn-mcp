@@ -204,12 +204,12 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "resize_display",
-            "Set virtual display resolution (e.g. 1280x800 for VLM loops).",
+            "Set the size of the target's screen (e.g. 1280x800 for VLM loops). The next screenshot shows the new size.",
             schema_json::<ResizeDisplayArgs>(),
         ),
         tool_def(
             "clipboard",
-            "Set the target's clipboard text.",
+            "Set the target's clipboard text. For text the keyboard cannot type (letters outside ASCII), set it here and paste it with the hotkey ctrl+v. Never put a password or other secret here: use secure_input.",
             schema_json::<ClipboardArgs>(),
         ),
         tool_def(
