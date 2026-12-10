@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::secure_input::{self, SecureInputs};
 use crate::tools::{call_tool, list_tool_definitions};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -30,11 +31,16 @@ struct RpcRequest {
 #[derive(Clone)]
 pub struct McpServer {
     backend: Arc<dyn Backend>,
+    secure_inputs: Arc<SecureInputs>,
 }
 
 impl McpServer {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
-        Self { backend }
+        let secure_inputs = SecureInputs::new(backend.clone());
+        Self {
+            backend,
+            secure_inputs,
+        }
     }
 
     pub async fn handle_line(&self, line: &str) -> Option<Value> {
@@ -67,14 +73,22 @@ impl McpServer {
                 }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": list_tool_definitions() })),
+            "tools/list" => {
+                let mut tools = list_tool_definitions();
+                tools.push(SecureInputs::tool_definition());
+                Ok(json!({ "tools": tools }))
+            }
             "tools/call" => {
                 let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = req.params.get("arguments").cloned().unwrap_or(Value::Null);
                 if name.is_empty() {
                     Err((-32602, "tools/call requires 'name'".to_owned()))
                 } else {
-                    let res = call_tool(self.backend.as_ref(), name, arguments).await;
+                    let res = if name == secure_input::TOOL {
+                        self.secure_inputs.call(arguments).await
+                    } else {
+                        call_tool(self.backend.as_ref(), name, arguments).await
+                    };
                     Ok(json!({
                         "content": res.content,
                         "isError": res.is_error,
