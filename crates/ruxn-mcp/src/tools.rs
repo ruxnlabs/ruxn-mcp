@@ -416,7 +416,7 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolResult
     serde_json::from_value(val).map_err(|e| ToolResult::err(format!("invalid arguments: {e}")))
 }
 
-fn sanitize_error(err: &BackendError) -> String {
+pub(crate) fn sanitize_error(err: &BackendError) -> String {
     let raw = err.to_string();
     if let Ok(key) = std::env::var("RUXN_API_KEY")
         && !key.is_empty()

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::pair_device::{self, PairDevices};
 use crate::secure_input::{self, SecureInputs};
 use crate::tools::{call_tool, list_tool_definitions};
 
@@ -32,14 +33,17 @@ struct RpcRequest {
 pub struct McpServer {
     backend: Arc<dyn Backend>,
     secure_inputs: Arc<SecureInputs>,
+    pair_devices: Arc<PairDevices>,
 }
 
 impl McpServer {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
         let secure_inputs = SecureInputs::new(backend.clone());
+        let pair_devices = PairDevices::new(backend.clone());
         Self {
             backend,
             secure_inputs,
+            pair_devices,
         }
     }
 
@@ -76,6 +80,7 @@ impl McpServer {
             "tools/list" => {
                 let mut tools = list_tool_definitions();
                 tools.push(SecureInputs::tool_definition());
+                tools.push(PairDevices::tool_definition());
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => {
@@ -86,6 +91,8 @@ impl McpServer {
                 } else {
                     let res = if name == secure_input::TOOL {
                         self.secure_inputs.call(arguments).await
+                    } else if name == pair_device::TOOL {
+                        self.pair_devices.call(arguments).await
                     } else {
                         call_tool(self.backend.as_ref(), name, arguments).await
                     };

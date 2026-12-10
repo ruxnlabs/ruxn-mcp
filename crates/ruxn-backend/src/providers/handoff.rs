@@ -12,8 +12,8 @@ use crate::transport::DisplayEndpoint;
 
 const PAIRING: &str = "Give the person this link to open in the remoteman app on their device. \
 A device this machine has not paired with is refused: the person first opens pairing for the \
-machine in Guesthouse (the machine's settings, Remote view) and accepts their device there. Only \
-a person can do that.";
+machine in Guesthouse (the machine's settings, Remote view) and accepts their device there, or \
+you call pair_device, which gives them a page to accept it on. Only a person can accept.";
 const THIS_PC_ONLY: &str = " The link's address is this PC's own, so it works only on this PC: \
 no address on a network was found for it.";
 const NO_FINGERPRINT: &str = " The host's fingerprint is not known here, so the person compares \
