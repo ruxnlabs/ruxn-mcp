@@ -45,12 +45,43 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
                             "answer": "status",
                             "protocol": 2,
                             "machines": [
-                                {"name": "lab-win", "system": "windows", "state": "running", "allow_mcp": true},
+                                {"name": "lab-win", "system": "windows", "state": "running", "allow_mcp": true, "remote_view": true, "remote_port": 7792},
                                 {"name": "locked-win", "system": "windows", "state": "running", "allow_mcp": false}
                             ],
                             "cards": []
                         }),
                         "mcp_screen" => json!({"answer": "mcp_screen", "pipe": reply_pipe}),
+                        "remote_view" => json!({
+                            "answer": "share",
+                            "info": {
+                                "machine": "lab-win",
+                                "state": "listening",
+                                "port": 7792,
+                                "fingerprint": "deadbeef1234",
+                                "pairing": true
+                            }
+                        }),
+                        "share" => json!({
+                            "answer": "share",
+                            "info": {
+                                "machine": "lab-win",
+                                "state": "listening",
+                                "port": 7792,
+                                "fingerprint": "deadbeef1234",
+                                "pairing": true
+                            }
+                        }),
+                        "pair_close" => json!({
+                            "answer": "share",
+                            "info": {
+                                "machine": "lab-win",
+                                "state": "listening",
+                                "port": 7792,
+                                "fingerprint": "deadbeef1234",
+                                "pairing": false,
+                                "closed_reason": "asked"
+                            }
+                        }),
                         _ => json!({"answer": "refused", "reason": "unexpected"}),
                     };
                     let mut out = serde_json::to_vec(&resp).unwrap();
@@ -91,6 +122,7 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
                         })
                     }
                     "input" => json!({"id": id, "ok": true, "dispatched": 1}),
+                    "clipboard" => json!({"id": id, "ok": true}),
                     "disconnect" => {
                         let mut out = serde_json::to_vec(&json!({"id": id, "ok": true})).unwrap();
                         out.push(b'\n');
@@ -129,6 +161,9 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"screenshot","arguments":{"target_id":"lab-win","format":"png"}}}),
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"act","arguments":{"target_id":"lab-win","coord_space":"pixels","actions":[{"type":"key","key":"enter"}]}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"screenshot","arguments":{"target_id":"locked-win","format":"png"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"clipboard","arguments":{"target_id":"lab-win","text":"hello windows"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"human_takeover","arguments":{"target_id":"lab-win"}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pair_device","arguments":{"target_id":"lab-win","open_seconds":60}}}),
         ];
         for req in &reqs {
             writeln!(stdin, "{req}").unwrap();
@@ -157,6 +192,21 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
                     assert_eq!(resp["result"]["isError"], true);
                     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
                     assert!(text.contains("Allow MCP control"), "unexpected denial: {text}");
+                }
+                7 => {
+                    assert_eq!(resp["result"]["isError"], false);
+                }
+                8 => {
+                    assert_eq!(resp["result"]["isError"], false);
+                    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains("deadbeef1234"), "missing fingerprint: {text}");
+                    assert!(text.contains("7792"), "missing port: {text}");
+                }
+                9 => {
+                    assert_eq!(resp["result"]["isError"], false);
+                    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains("approve_url"), "missing approve_url: {text}");
+                    assert!(text.contains("deadbeef1234"), "missing fingerprint in pair_device: {text}");
                 }
                 other => panic!("unexpected id {other}"),
             }

@@ -21,7 +21,9 @@ use crate::local_reaper::{reap_once, spawn_reaper};
 use crate::local_screen::{LocalScreenEndpoint, LocalScreenPool};
 use crate::providers::guesthouse::GuesthouseProvider;
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
-use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
+use crate::providers::guesthouse_windows::{
+    WindowsGuesthouseProvider, enrich_windows_endpoint, lan_address,
+};
 use crate::providers::handoff::hand_off;
 use crate::providers::pairing::Pairing;
 use crate::providers::remoteman::RemotemanProvider;
@@ -140,21 +142,29 @@ impl LocalBackend {
         Ok((self.guesthouse.list_all_targets().await?, false))
     }
 
-    async fn resolve_display(&self, id: &str) -> BackendResult<(String, DisplayEndpoint)> {
+    async fn resolve_display(&self, id: &str) -> BackendResult<(String, DisplayEndpoint, bool)> {
         validate_identifier("target", id)?;
-        let (entries, _) = self.gather_guesthouse_vms().await?;
+        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
         for entry in entries {
             if entry.target.id == id || entry.target.name == id {
                 if !entry.allow_mcp {
                     return Err(mcp_disabled_error(&entry.target.name));
                 }
-                let ep = entry.endpoint.ok_or_else(|| {
+                let mut ep = entry.endpoint.ok_or_else(|| {
                     BackendError::NotSupported(format!(
                         "VM '{}' does not have remote view enabled",
                         entry.target.name
                     ))
                 })?;
-                return Ok((entry.target.name, ep));
+                if via_windows {
+                    let info = self
+                        .guesthouse_win
+                        .remote_view(&entry.target.name)
+                        .await
+                        .ok();
+                    enrich_windows_endpoint(&mut ep, info.as_ref(), lan_address());
+                }
+                return Ok((entry.target.name, ep, via_windows));
             }
         }
         let hosts = self.remoteman.list_hosts();
@@ -163,7 +173,7 @@ impl LocalBackend {
             .find(|h| h.id == id || h.name == id || h.addr == id)
         {
             let ep = h.to_display_endpoint();
-            return Ok((h.name, ep));
+            return Ok((h.name, ep, false));
         }
         Err(BackendError::NotFound(format!("target '{id}' not found")))
     }
@@ -209,7 +219,7 @@ impl LocalBackend {
             })?;
             return self.pool.get_or_create(id, endpoint).await;
         }
-        let (_, endpoint) = self.resolve_display(id).await?;
+        let (_, endpoint, _) = self.resolve_display(id).await?;
         self.pool.get_or_create(id, endpoint).await
     }
 
@@ -287,10 +297,7 @@ impl Backend for LocalBackend {
                     }
                 }
             }
-            if entry.endpoint.is_some()
-                && has_ctl
-                && !vm.capabilities.iter().any(|c| c == "stream_token")
-            {
+            if entry.endpoint.is_some() && !vm.capabilities.iter().any(|c| c == "stream_token") {
                 vm.capabilities.push("stream_token".to_owned());
             }
             targets.push(vm);
@@ -446,7 +453,7 @@ impl Backend for LocalBackend {
         id: &str,
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse> {
-        let (name, ep) = self.resolve_display(id).await?;
+        let (name, ep, _) = self.resolve_display(id).await?;
         Ok(hand_off(id, name, ep, &req))
     }
 
@@ -455,8 +462,12 @@ impl Backend for LocalBackend {
     }
 
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
-        let (name, _) = self.resolve_display(id).await?;
-        Pairing::open(self.guesthouse.vm_bin.as_deref(), &name, seconds).await
+        let (name, _, via_windows) = self.resolve_display(id).await?;
+        if via_windows {
+            Pairing::open_windows(self.guesthouse_win.clone(), name, seconds).await
+        } else {
+            Pairing::open(self.guesthouse.vm_bin.as_deref(), &name, seconds).await
+        }
     }
 
     async fn status_summary(&self) -> ProviderStatus {

@@ -17,9 +17,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use crate::providers::guesthouse_windows::{WindowsGuesthouseProvider, WindowsShareInfo};
 use crate::{BackendError, BackendResult};
 
 const FIRST_WORD_WAIT: Duration = Duration::from_secs(20);
+const WINDOWS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const VERB: &str = "mcp-pair";
 
 /// A device that asked to pair and waits for an answer. Its `Debug` prints neither the name nor
@@ -163,6 +165,90 @@ impl Pairing {
         }
     }
 
+    /// Opens pairing for a Windows Guesthouse machine via its control pipe (`share` /
+    /// `remote_view` / `pair_accept` / `pair_decline` / `pair_close`).
+    pub async fn open_windows(
+        provider: WindowsGuesthouseProvider,
+        machine: String,
+        seconds: u64,
+    ) -> BackendResult<Self> {
+        Self::open_windows_with_poll(provider, machine, seconds, WINDOWS_POLL_INTERVAL).await
+    }
+
+    async fn open_windows_with_poll(
+        provider: WindowsGuesthouseProvider,
+        machine: String,
+        seconds: u64,
+        poll_interval: Duration,
+    ) -> BackendResult<Self> {
+        let initial = provider.open_pairing(&machine, seconds).await?;
+        if !initial.pairing && initial.pending.is_none() {
+            let reason = initial
+                .reason
+                .or(initial.closed_reason)
+                .unwrap_or_else(|| "pairing did not open".into());
+            return Err(BackendError::Provider(reason));
+        }
+        let (says, state) = watch::channel(PairState {
+            open: initial.pairing,
+            waiting: initial.pending,
+            ended: None,
+        });
+        let (answers, mut asked) = mpsc::channel::<Answer>(4);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate first tick since we already have `initial`.
+            ticker.tick().await;
+            let ended = loop {
+                tokio::select! {
+                    answer = asked.recv() => match answer {
+                        Some(Answer::Accept) => {
+                            match provider.pair_accept(&machine).await {
+                                Ok(info) => {
+                                    if let Some(done) = apply_windows_info(&says, info, "paired") {
+                                        break done;
+                                    }
+                                }
+                                Err(e) => break e.to_string(),
+                            }
+                        }
+                        Some(Answer::Decline) => {
+                            match provider.pair_decline(&machine).await {
+                                Ok(info) => {
+                                    if let Some(done) = apply_windows_info(&says, info, "declined") {
+                                        break done;
+                                    }
+                                }
+                                Err(e) => break e.to_string(),
+                            }
+                        }
+                        Some(Answer::Close) | None => {
+                            let _ = provider.pair_close(&machine).await;
+                            break "asked".to_owned();
+                        }
+                    },
+                    _ = ticker.tick() => {
+                        match provider.remote_view(&machine).await {
+                            Ok(info) => {
+                                if let Some(done) = apply_windows_info(&says, info, "timeout") {
+                                    break done;
+                                }
+                            }
+                            Err(e) => break e.to_string(),
+                        }
+                    }
+                }
+            };
+            let _ = says.send(PairState {
+                open: false,
+                waiting: None,
+                ended: Some(ended),
+            });
+        });
+        Ok(Self { state, answers })
+    }
+
     pub fn now(&self) -> PairState {
         self.state.borrow().clone()
     }
@@ -175,6 +261,29 @@ impl Pairing {
     pub async fn answer(&self, answer: Answer) {
         let _ = self.answers.send(answer).await;
     }
+}
+
+fn apply_windows_info(
+    says: &watch::Sender<PairState>,
+    info: WindowsShareInfo,
+    default_close: &str,
+) -> Option<String> {
+    if !info.pairing && info.pending.is_none() {
+        return Some(
+            info.closed_reason
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_close.to_owned()),
+        );
+    }
+    let next = PairState {
+        open: info.pairing,
+        waiting: info.pending,
+        ended: None,
+    };
+    if *says.borrow() != next {
+        let _ = says.send(next);
+    }
+    None
 }
 
 /// The first line Guesthouse wrote about what went wrong, which is the one written for a person.
@@ -251,5 +360,82 @@ mod tests {
         let refused = Pairing::open(Some(&program), "other", 90).await;
         assert!(matches!(refused, Err(BackendError::Provider(said)) if said == "wrong words"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_pairing_opens_polls_pending_and_accepts() {
+        use async_trait::async_trait;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Mutex;
+
+        use crate::providers::guesthouse_windows::ControlPipeTransport;
+
+        struct ScriptedPipe {
+            polls: AtomicUsize,
+            seen: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ControlPipeTransport for ScriptedPipe {
+            fn pipe_label(&self) -> String {
+                "scripted".into()
+            }
+
+            async fn ask(&self, request: Value) -> BackendResult<Value> {
+                let ask = request["ask"].as_str().unwrap_or("").to_owned();
+                self.seen.lock().await.push(ask.clone());
+                Ok(match ask.as_str() {
+                    "share" => json!({"answer": "share", "info": {"pairing": true}}),
+                    "remote_view" => {
+                        let n = self.polls.fetch_add(1, Ordering::Relaxed);
+                        if n == 0 {
+                            json!({"answer": "share", "info": {"pairing": true}})
+                        } else {
+                            json!({"answer": "share", "info": {
+                                "pairing": false,
+                                "pending": {"name": "Pixel", "fingerprint": "cd", "code": "654 321", "seconds": 59}
+                            }})
+                        }
+                    }
+                    "pair_accept" => {
+                        json!({"answer": "share", "info": {"pairing": false, "closed_reason": "paired"}})
+                    }
+                    "pair_close" => {
+                        json!({"answer": "share", "info": {"pairing": false, "closed_reason": "asked"}})
+                    }
+                    _ => json!({"answer": "refused", "reason": "unexpected"}),
+                })
+            }
+        }
+
+        let pipe = Arc::new(ScriptedPipe {
+            polls: AtomicUsize::new(0),
+            seen: Mutex::default(),
+        });
+        let provider = WindowsGuesthouseProvider::with_transport(pipe.clone());
+        let pairing = Pairing::open_windows_with_poll(
+            provider,
+            "win11".into(),
+            120,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(pairing.now().open);
+        let mut state = pairing.watch();
+        while pairing.now().waiting.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert_eq!(pairing.now().waiting.unwrap().code, "654 321");
+        pairing.answer(Answer::Accept).await;
+        while pairing.now().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert_eq!(pairing.now().ended.as_deref(), Some("paired"));
+        let seen = pipe.seen.lock().await;
+        assert!(seen.iter().any(|s| s == "share"));
+        assert!(seen.iter().any(|s| s == "pair_accept"));
     }
 }

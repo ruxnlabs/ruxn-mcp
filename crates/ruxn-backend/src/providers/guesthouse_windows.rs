@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::providers::guesthouse_parse::{GuesthouseTargetEntry, kind_os};
+use crate::providers::pairing::Waiting;
 use crate::transport::DisplayEndpoint;
 use crate::{BackendError, BackendResult};
 
@@ -156,6 +157,49 @@ struct PipeSnapshot {
     label: String,
     #[serde(default)]
     taken: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WindowsShareInfo {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub pairing: bool,
+    #[serde(default)]
+    pub pending: Option<Waiting>,
+    #[serde(default)]
+    pub closed_reason: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Best-effort LAN IPv4 address of this PC via the OS routing table (no packet sent).
+pub fn lan_address() -> Option<std::net::IpAddr> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+fn format_host_port(ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn parse_share_answer(val: Value) -> BackendResult<WindowsShareInfo> {
+    if val.get("answer").and_then(Value::as_str) != Some("share") {
+        return Err(BackendError::Provider(
+            "unexpected response to remote view request".into(),
+        ));
+    }
+    let info = val.get("info").cloned().unwrap_or_else(|| json!({}));
+    serde_json::from_value(info)
+        .map_err(|e| BackendError::Transport(format!("parse remote view info: {e}")))
 }
 
 #[derive(Clone)]
@@ -337,6 +381,75 @@ impl WindowsGuesthouseProvider {
             .await?;
         Ok(())
     }
+
+    pub async fn remote_view(&self, name: &str) -> BackendResult<WindowsShareInfo> {
+        validate_identifier("target", name)?;
+        let val = self
+            .ask_checked(json!({"ask": "remote_view", "name": name}))
+            .await?;
+        parse_share_answer(val)
+    }
+
+    pub async fn open_pairing(&self, name: &str, seconds: u64) -> BackendResult<WindowsShareInfo> {
+        validate_identifier("target", name)?;
+        let secs = seconds.clamp(1, u32::MAX as u64) as u32;
+        let val = self
+            .ask_checked(json!({
+                "ask": "share",
+                "name": name,
+                "pairing": true,
+                "pairing_seconds": secs
+            }))
+            .await?;
+        parse_share_answer(val)
+    }
+
+    pub async fn pair_accept(&self, name: &str) -> BackendResult<WindowsShareInfo> {
+        validate_identifier("target", name)?;
+        let val = self
+            .ask_checked(json!({"ask": "pair_accept", "name": name}))
+            .await?;
+        parse_share_answer(val)
+    }
+
+    pub async fn pair_decline(&self, name: &str) -> BackendResult<WindowsShareInfo> {
+        validate_identifier("target", name)?;
+        let val = self
+            .ask_checked(json!({"ask": "pair_decline", "name": name}))
+            .await?;
+        parse_share_answer(val)
+    }
+
+    pub async fn pair_close(&self, name: &str) -> BackendResult<WindowsShareInfo> {
+        validate_identifier("target", name)?;
+        let val = self
+            .ask_checked(json!({"ask": "pair_close", "name": name}))
+            .await?;
+        parse_share_answer(val)
+    }
+}
+
+/// Fills a Windows VM's `DisplayEndpoint` with the guest host's fingerprint and this PC's LAN
+/// address so `human_takeover` produces a link another device on the network can verify and reach.
+pub fn enrich_windows_endpoint(
+    ep: &mut DisplayEndpoint,
+    info: Option<&WindowsShareInfo>,
+    lan_ip: Option<std::net::IpAddr>,
+) {
+    if let Some(fp) = info
+        .and_then(|s| s.fingerprint.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        ep.fingerprint = Some(fp.to_owned());
+    }
+    let port = info
+        .and_then(|s| s.port)
+        .or_else(|| ep.addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()));
+    if ep.lan_addr.is_none()
+        && let (Some(ip), Some(port)) = (lan_ip, port)
+    {
+        ep.lan_addr = Some(format_host_port(ip, port));
+    }
 }
 
 fn resolve_snapshot_id(snaps: &[SnapshotInfo], query: &str) -> BackendResult<u64> {
@@ -472,5 +585,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("MCP control is off"));
+    }
+
+    #[tokio::test]
+    async fn remote_view_and_pairing_commands_parse_share_info() {
+        let pipe = Arc::new(MockPipe {
+            seen: Mutex::default(),
+            reply: json!({
+                "answer": "share",
+                "info": {
+                    "machine": "win11",
+                    "state": "listening",
+                    "port": 7792,
+                    "fingerprint": "abcdef0123456789",
+                    "pairing": true,
+                    "pending": {
+                        "name": "Pixel",
+                        "fingerprint": "112233",
+                        "code": "123 456",
+                        "seconds": 55
+                    },
+                    "closed_reason": null,
+                    "reason": null
+                }
+            }),
+        });
+        let provider = WindowsGuesthouseProvider::with_transport(pipe.clone());
+        let info = provider.open_pairing("win11", 300).await.unwrap();
+        assert_eq!(info.port, Some(7792));
+        assert_eq!(info.fingerprint.as_deref(), Some("abcdef0123456789"));
+        assert!(info.pairing);
+        assert_eq!(info.pending.as_ref().unwrap().code, "123 456");
+
+        let mut ep = DisplayEndpoint {
+            addr: "127.0.0.1:7792".into(),
+            lan_addr: None,
+            fingerprint: None,
+            state_dir: None,
+            placement: Some("mirror".into()),
+            relay: None,
+            relay_token: None,
+            relay_tls: None,
+            relay_tls_fp: None,
+        };
+        enrich_windows_endpoint(
+            &mut ep,
+            Some(&info),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                192, 168, 1, 20,
+            ))),
+        );
+        assert_eq!(ep.lan_addr.as_deref(), Some("192.168.1.20:7792"));
+        assert_eq!(ep.fingerprint.as_deref(), Some("abcdef0123456789"));
+
+        let seen = pipe.seen.lock().await;
+        assert_eq!(seen[0]["ask"], "share");
+        assert_eq!(seen[0]["pairing"], true);
+        assert_eq!(seen[0]["pairing_seconds"], 300);
     }
 }
