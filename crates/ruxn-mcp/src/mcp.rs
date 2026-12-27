@@ -47,6 +47,10 @@ impl McpServer {
         }
     }
 
+    pub async fn shutdown(&self) {
+        self.pair_devices.close_all().await;
+    }
+
     pub async fn handle_line(&self, line: &str) -> Option<Value> {
         let req: RpcRequest = match serde_json::from_str(line) {
             Ok(r) => r,
@@ -129,6 +133,7 @@ pub async fn run_stdio(server: McpServer) -> anyhow::Result<()> {
             stdout.flush().await?;
         }
     }
+    server.shutdown().await;
     Ok(())
 }
 

@@ -80,6 +80,7 @@ impl RemotemanHost {
         let addr = url_encode(&self.addr);
         let mut uri = match &self.fingerprint {
             Some(fp) if !fp.is_empty() => {
+                let fp = url_encode(fp);
                 format!("remoteman://pair?v=0&name={name}&addr={addr}&fp={fp}")
             }
             _ => format!("remoteman://pair?v=0&name={name}&addr={addr}"),
@@ -404,4 +405,31 @@ pub fn cert_der_fingerprint(cert_path: &Path) -> Option<String> {
     let bytes = std::fs::read(cert_path).ok()?;
     let digest = Sha256::digest(&bytes);
     Some(hex::encode(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remoteman_uri_url_encodes_fingerprint() {
+        let host = RemotemanHost {
+            id: "vm".into(),
+            name: "lab-win".into(),
+            addr: "192.168.1.20:7792".into(),
+            os: None,
+            fingerprint: Some("ab12&extra=1".into()),
+            placement: None,
+            state_dir: None,
+            relay: None,
+            relay_token: None,
+            relay_tls: None,
+            relay_tls_fp: None,
+        };
+        let uri = host.remoteman_uri();
+        assert_eq!(
+            uri,
+            "remoteman://pair?v=0&name=lab-win&addr=192.168.1.20%3A7792&fp=ab12%26extra%3D1"
+        );
+    }
 }

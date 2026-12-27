@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 #[cfg(unix)]
-use ruxn_api::{CreateTargetRequest, StreamMode, StreamTokenRequest};
-use ruxn_api::{PowerAction, TargetKind, TargetState};
+use ruxn_api::CreateTargetRequest;
+use ruxn_api::{PowerAction, StreamMode, StreamTokenRequest, TargetKind, TargetState};
 use ruxn_backend::providers::guesthouse::GuesthouseProvider;
 use ruxn_backend::providers::guesthouse_parse::parse_list_json_output;
 use ruxn_backend::providers::guesthouse_windows::{
@@ -313,6 +313,142 @@ async fn allow_mcp_gates_listing_and_direct_control() {
         .await
         .unwrap_err();
     assert!(matches!(denied, BackendError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn windows_human_takeover_and_pairing_respect_allow_mcp_and_share_state() {
+    struct MockWinShare {
+        state: &'static str,
+        seen: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ControlPipeTransport for MockWinShare {
+        fn pipe_label(&self) -> String {
+            "mock-win-share".into()
+        }
+
+        async fn ask(&self, req: serde_json::Value) -> BackendResult<serde_json::Value> {
+            let ask = req["ask"].as_str().unwrap_or("").to_owned();
+            self.seen.lock().await.push(ask.clone());
+            match ask.as_str() {
+                "status" => Ok(serde_json::json!({
+                    "answer": "status",
+                    "protocol": 2,
+                    "machines": [
+                        {"name": "win-ok", "system": "windows", "state": "running", "allow_mcp": true, "remote_view": true, "remote_port": 7792},
+                        {"name": "win-off", "system": "windows", "state": "running", "allow_mcp": false, "remote_view": true, "remote_port": 7793}
+                    ],
+                    "cards": []
+                })),
+                "remote_view" => Ok(serde_json::json!({
+                    "answer": "share",
+                    "info": {
+                        "machine": "win-ok",
+                        "state": self.state,
+                        "port": 7792,
+                        "fingerprint": "deadbeef1234",
+                        "pairing": false,
+                        "reason": (self.state == "failed").then_some("the port is taken")
+                    }
+                })),
+                "share" => Ok(serde_json::json!({
+                    "answer": "share",
+                    "info": {
+                        "machine": "win-ok",
+                        "state": "listening",
+                        "port": 7792,
+                        "fingerprint": "deadbeef1234",
+                        "pairing": true
+                    }
+                })),
+                "pair_close" => Ok(serde_json::json!({
+                    "answer": "share",
+                    "info": {"pairing": false, "closed_reason": "asked"}
+                })),
+                _ => Ok(serde_json::json!({"answer": "refused", "reason": "unexpected"})),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pipe = Arc::new(MockWinShare {
+        state: "listening",
+        seen: tokio::sync::Mutex::default(),
+    });
+    let backend = LocalBackend::with_all_providers(
+        GuesthouseProvider::with_paths(None, None),
+        WindowsGuesthouseProvider::with_transport(pipe.clone()),
+        RemotemanProvider::with_paths(tmp.path().join("rm"), tmp.path().join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    );
+
+    // Without remoteman-ctl, both capabilities() and list_targets() still expose stream_token.
+    let caps = backend.capabilities().await.unwrap();
+    assert!(caps.features.iter().any(|c| c == "stream_token"));
+    let targets = backend.list_targets().await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].capabilities.iter().any(|c| c == "stream_token"));
+
+    // Allowed VM enriches fingerprint and port.
+    let tok = backend
+        .stream_token(
+            "win-ok",
+            StreamTokenRequest {
+                mode: StreamMode::Control,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok.fingerprint.as_deref(), Some("deadbeef1234"));
+    assert!(tok.remoteman_uri.contains("fp=deadbeef1234"));
+    assert!(tok.remoteman_uri.contains("7792"));
+
+    // Denied VM is refused for both human_takeover and open_pairing.
+    let denied_tok = backend
+        .stream_token(
+            "win-off",
+            StreamTokenRequest {
+                mode: StreamMode::Control,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_tok, BackendError::Conflict(_)));
+    let denied_pair = backend.open_pairing("win-off", 60).await.err().unwrap();
+    assert!(matches!(denied_pair, BackendError::Conflict(_)));
+
+    // Opening pairing on Windows works over the pipe without an extra remote_view call.
+    pipe.seen.lock().await.clear();
+    let pairing = backend.open_pairing("win-ok", 60).await.unwrap();
+    assert!(pairing.now().open);
+    let seen = pipe.seen.lock().await.clone();
+    assert!(seen.contains(&"share".to_owned()));
+    assert!(!seen.contains(&"remote_view".to_owned()));
+    drop(pairing);
+
+    // Failed remote_view state is surfaced instead of handing out a dead link.
+    let failed_backend = LocalBackend::with_all_providers(
+        GuesthouseProvider::with_paths(None, None),
+        WindowsGuesthouseProvider::with_transport(Arc::new(MockWinShare {
+            state: "failed",
+            seen: tokio::sync::Mutex::default(),
+        })),
+        RemotemanProvider::with_paths(tmp.path().join("rm"), tmp.path().join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    );
+    let err = failed_backend
+        .stream_token(
+            "win-ok",
+            StreamTokenRequest {
+                mode: StreamMode::Control,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("the port is taken"), "{err}");
 }
 
 #[test]
