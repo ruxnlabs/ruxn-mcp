@@ -142,7 +142,11 @@ impl LocalBackend {
         Ok((self.guesthouse.list_all_targets().await?, false))
     }
 
-    async fn resolve_display(&self, id: &str) -> BackendResult<(String, DisplayEndpoint, bool)> {
+    async fn resolve_display(
+        &self,
+        id: &str,
+        enrich: bool,
+    ) -> BackendResult<(String, DisplayEndpoint, bool)> {
         validate_identifier("target", id)?;
         let (entries, via_windows) = self.gather_guesthouse_vms().await?;
         for entry in entries {
@@ -156,12 +160,29 @@ impl LocalBackend {
                         entry.target.name
                     ))
                 })?;
-                if via_windows {
+                if via_windows && enrich {
                     let info = self
                         .guesthouse_win
                         .remote_view(&entry.target.name)
                         .await
                         .ok();
+                    if let Some(share) = &info {
+                        match share.state.as_deref() {
+                            Some("failed") => {
+                                let why = share.reason.clone().unwrap_or_else(|| {
+                                    format!("remote view failed for VM '{}'", entry.target.name)
+                                });
+                                return Err(BackendError::Provider(why));
+                            }
+                            Some("off") => {
+                                return Err(BackendError::NotSupported(format!(
+                                    "VM '{}' does not have remote view enabled",
+                                    entry.target.name
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
                     enrich_windows_endpoint(&mut ep, info.as_ref(), lan_address());
                 }
                 return Ok((entry.target.name, ep, via_windows));
@@ -219,7 +240,7 @@ impl LocalBackend {
             })?;
             return self.pool.get_or_create(id, endpoint).await;
         }
-        let (_, endpoint, _) = self.resolve_display(id).await?;
+        let (_, endpoint, _) = self.resolve_display(id, false).await?;
         self.pool.get_or_create(id, endpoint).await
     }
 
@@ -269,6 +290,7 @@ impl Backend for LocalBackend {
                 "input".to_owned(),
                 "resize".to_owned(),
                 "clipboard".to_owned(),
+                "stream_token".to_owned(),
             ]);
         }
         if self.pool.ctl_bin().is_some() {
@@ -453,7 +475,7 @@ impl Backend for LocalBackend {
         id: &str,
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse> {
-        let (name, ep, _) = self.resolve_display(id).await?;
+        let (name, ep, _) = self.resolve_display(id, true).await?;
         Ok(hand_off(id, name, ep, &req))
     }
 
@@ -462,7 +484,7 @@ impl Backend for LocalBackend {
     }
 
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
-        let (name, _, via_windows) = self.resolve_display(id).await?;
+        let (name, _, via_windows) = self.resolve_display(id, false).await?;
         if via_windows {
             Pairing::open_windows(self.guesthouse_win.clone(), name, seconds).await
         } else {

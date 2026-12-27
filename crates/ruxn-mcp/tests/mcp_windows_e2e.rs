@@ -46,7 +46,7 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
                             "protocol": 2,
                             "machines": [
                                 {"name": "lab-win", "system": "windows", "state": "running", "allow_mcp": true, "remote_view": true, "remote_port": 7792},
-                                {"name": "locked-win", "system": "windows", "state": "running", "allow_mcp": false}
+                                {"name": "locked-win", "system": "windows", "state": "running", "allow_mcp": false, "remote_view": true, "remote_port": 7793}
                             ],
                             "cards": []
                         }),
@@ -164,6 +164,8 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"clipboard","arguments":{"target_id":"lab-win","text":"hello windows"}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"human_takeover","arguments":{"target_id":"lab-win"}}}),
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"pair_device","arguments":{"target_id":"lab-win","open_seconds":60}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"human_takeover","arguments":{"target_id":"locked-win"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"pair_device","arguments":{"target_id":"locked-win","open_seconds":60}}}),
         ];
         for req in &reqs {
             writeln!(stdin, "{req}").unwrap();
@@ -207,6 +209,11 @@ async fn ruxn_mcp_stdio_drives_windows_pipe_and_gating_end_to_end() {
                     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
                     assert!(text.contains("approve_url"), "missing approve_url: {text}");
                     assert!(text.contains("deadbeef1234"), "missing fingerprint in pair_device: {text}");
+                }
+                10 | 11 => {
+                    assert_eq!(resp["result"]["isError"], true);
+                    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains("Allow MCP control"), "unexpected denial: {text}");
                 }
                 other => panic!("unexpected id {other}"),
             }

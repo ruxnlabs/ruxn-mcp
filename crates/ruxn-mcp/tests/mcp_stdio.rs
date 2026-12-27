@@ -416,3 +416,110 @@ async fn a_device_is_let_in_by_the_person_on_the_page_and_the_caller_learns_only
         "{page}"
     );
 }
+
+#[tokio::test]
+async fn shutdown_closes_open_windows_pairing_and_empty_fingerprint_cannot_be_accepted() {
+    use ruxn_backend::LocalBackend;
+    use ruxn_backend::providers::guesthouse::GuesthouseProvider;
+    use ruxn_backend::providers::guesthouse_windows::{
+        ControlPipeTransport, WindowsGuesthouseProvider,
+    };
+    use ruxn_backend::providers::remoteman::RemotemanProvider;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    struct MockWinPairPipe {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ControlPipeTransport for MockWinPairPipe {
+        fn pipe_label(&self) -> String {
+            "mock-win-pair".into()
+        }
+
+        async fn ask(&self, req: Value) -> BackendResult<Value> {
+            let ask = req["ask"].as_str().unwrap_or("").to_owned();
+            self.seen.lock().await.push(ask.clone());
+            Ok(match ask.as_str() {
+                "status" => serde_json::json!({
+                    "answer": "status",
+                    "protocol": 2,
+                    "machines": [
+                        {"name": "win11", "system": "windows", "state": "running", "allow_mcp": true, "remote_view": true, "remote_port": 7792}
+                    ],
+                    "cards": []
+                }),
+                "remote_view" => serde_json::json!({
+                    "answer": "share",
+                    "info": {
+                        "machine": "win11",
+                        "state": "listening",
+                        "port": 7792,
+                        "fingerprint": "deadbeef1234",
+                        "pairing": false,
+                        "pending": {"name": "Phone", "code": "123 456", "fingerprint": "", "seconds": 50}
+                    }
+                }),
+                "share" => serde_json::json!({
+                    "answer": "share",
+                    "info": {
+                        "machine": "win11",
+                        "state": "listening",
+                        "port": 7792,
+                        "fingerprint": "deadbeef1234",
+                        "pairing": false,
+                        "pending": {"name": "Phone", "code": "123 456", "fingerprint": "", "seconds": 50}
+                    }
+                }),
+                "pair_close" => serde_json::json!({
+                    "answer": "share",
+                    "info": {"pairing": false, "closed_reason": "asked"}
+                }),
+                _ => serde_json::json!({"answer": "refused", "reason": "unexpected"}),
+            })
+        }
+    }
+
+    let pipe = Arc::new(MockWinPairPipe {
+        seen: Mutex::default(),
+    });
+    let dir = std::env::temp_dir().join(format!("ruxn-mcp-winpair-{}", std::process::id()));
+    let backend = Arc::new(LocalBackend::with_all_providers(
+        GuesthouseProvider::with_paths(None, None),
+        WindowsGuesthouseProvider::with_transport(pipe.clone()),
+        RemotemanProvider::with_paths(dir.join("rm"), dir.join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    ));
+    let server = McpServer::new(backend);
+    let opened = call_tool(
+        &server,
+        "pair_device",
+        serde_json::json!({"target_id": "win11"}),
+    )
+    .await;
+    let url = opened["approve_url"].as_str().unwrap();
+    let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, path) = rest.split_once('/').unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let body = "answer=accept&device=";
+    let post = format!(
+        "POST /{path} HTTP/1.1\r\nHost: HOST\r\nConnection: close\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let resp = http(port, &host, &post).await;
+    assert!(resp.starts_with("HTTP/1.1 303"), "{resp}");
+    assert!(
+        !pipe.seen.lock().await.iter().any(|s| s == "pair_accept"),
+        "empty device fingerprint must not be accepted"
+    );
+
+    server.shutdown().await;
+    assert!(
+        pipe.seen.lock().await.iter().any(|s| s == "pair_close"),
+        "shutdown must close open pairings"
+    );
+}

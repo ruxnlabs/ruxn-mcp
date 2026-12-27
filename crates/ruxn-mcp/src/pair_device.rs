@@ -205,6 +205,27 @@ impl PairDevices {
         }
     }
 
+    pub async fn close_all(&self) {
+        let active: Vec<Arc<Held>> = {
+            let held = self.held.lock().await;
+            held.values()
+                .filter(|one| one.pairing.now().ended.is_none())
+                .cloned()
+                .collect()
+        };
+        for one in active {
+            let mut state = one.pairing.watch();
+            if state.borrow_and_update().ended.is_some() {
+                continue;
+            }
+            one.pairing.answer(PairAnswer::Close).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while state.changed().await.is_ok() && state.borrow().ended.is_none() {}
+            })
+            .await;
+        }
+    }
+
     async fn listening(self: &Arc<Self>) -> std::io::Result<SocketAddr> {
         let serve = || async {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -259,7 +280,7 @@ async fn take(
     let same = now
         .waiting
         .as_ref()
-        .is_some_and(|device| device.fingerprint == sent.device);
+        .is_some_and(|device| !device.fingerprint.is_empty() && device.fingerprint == sent.device);
     let answer = match sent.answer.as_str() {
         "accept" if same => Some(PairAnswer::Accept),
         "decline" if same => Some(PairAnswer::Decline),

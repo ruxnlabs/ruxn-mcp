@@ -22,6 +22,8 @@ use crate::{BackendError, BackendResult};
 
 const FIRST_WORD_WAIT: Duration = Duration::from_secs(20);
 const WINDOWS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WINDOWS_MAX_POLL_ERRORS: u32 = 3;
+const WINDOWS_DEADLINE_GRACE: Duration = Duration::from_secs(120);
 const VERB: &str = "mcp-pair";
 
 /// A device that asked to pair and waits for an answer. Its `Debug` prints neither the name nor
@@ -195,18 +197,22 @@ impl Pairing {
             ended: None,
         });
         let (answers, mut asked) = mpsc::channel::<Answer>(4);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(seconds) + WINDOWS_DEADLINE_GRACE;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate first tick since we already have `initial`.
             ticker.tick().await;
+            let mut consecutive_errors = 0u32;
             let ended = loop {
                 tokio::select! {
                     answer = asked.recv() => match answer {
                         Some(Answer::Accept) => {
                             match provider.pair_accept(&machine).await {
                                 Ok(info) => {
-                                    if let Some(done) = apply_windows_info(&says, info, "paired") {
+                                    consecutive_errors = 0;
+                                    if let Some(done) = apply_windows_info(&says, info, "pairing ended without confirmation") {
                                         break done;
                                     }
                                 }
@@ -216,26 +222,54 @@ impl Pairing {
                         Some(Answer::Decline) => {
                             match provider.pair_decline(&machine).await {
                                 Ok(info) => {
-                                    if let Some(done) = apply_windows_info(&says, info, "declined") {
+                                    consecutive_errors = 0;
+                                    if let Some(done) = apply_windows_info(&says, info, "pairing ended without confirmation") {
                                         break done;
                                     }
                                 }
                                 Err(e) => break e.to_string(),
                             }
                         }
-                        Some(Answer::Close) | None => {
+                        Some(Answer::Close) => {
+                            match provider.pair_close(&machine).await {
+                                Ok(info) => {
+                                    let reason = info
+                                        .closed_reason
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "asked".to_owned());
+                                    break reason;
+                                }
+                                Err(e) => break e.to_string(),
+                            }
+                        }
+                        None => {
                             let _ = provider.pair_close(&machine).await;
                             break "asked".to_owned();
                         }
                     },
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = provider.pair_close(&machine).await;
+                        break "timeout".to_owned();
+                    }
                     _ = ticker.tick() => {
                         match provider.remote_view(&machine).await {
                             Ok(info) => {
+                                consecutive_errors = 0;
                                 if let Some(done) = apply_windows_info(&says, info, "timeout") {
                                     break done;
                                 }
                             }
-                            Err(e) => break e.to_string(),
+                            Err(BackendError::Provider(msg)) => {
+                                let _ = provider.pair_close(&machine).await;
+                                break BackendError::Provider(msg).to_string();
+                            }
+                            Err(e) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= WINDOWS_MAX_POLL_ERRORS {
+                                    let _ = provider.pair_close(&machine).await;
+                                    break e.to_string();
+                                }
+                            }
                         }
                     }
                 }
@@ -272,6 +306,7 @@ fn apply_windows_info(
         return Some(
             info.closed_reason
                 .filter(|s| !s.is_empty())
+                .or_else(|| info.reason.filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| default_close.to_owned()),
         );
     }
@@ -437,5 +472,256 @@ mod tests {
         let seen = pipe.seen.lock().await;
         assert!(seen.iter().any(|s| s == "share"));
         assert!(seen.iter().any(|s| s == "pair_accept"));
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_pairing_handles_async_accept_decline_close_drop_and_errors() {
+        use async_trait::async_trait;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Mutex;
+
+        use crate::providers::guesthouse_windows::ControlPipeTransport;
+
+        type PipeHandler = Box<dyn Fn(&str, usize) -> BackendResult<Value> + Send + Sync>;
+
+        struct QueuePipe {
+            seen: Mutex<Vec<String>>,
+            handler: PipeHandler,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ControlPipeTransport for QueuePipe {
+            fn pipe_label(&self) -> String {
+                "queue".into()
+            }
+
+            async fn ask(&self, request: Value) -> BackendResult<Value> {
+                let ask = request["ask"].as_str().unwrap_or("").to_owned();
+                self.seen.lock().await.push(ask.clone());
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                (self.handler)(&ask, n)
+            }
+        }
+
+        // 1. Initial share that fails to open pairing returns Provider error.
+        let closed_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|_, _| {
+                Ok(json!({
+                    "answer": "share",
+                    "info": {"pairing": false, "reason": "relay failed"}
+                }))
+            }),
+        });
+        let err = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(closed_pipe),
+            "win11".into(),
+            60,
+            Duration::from_millis(10),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("relay failed"), "{err}");
+
+        // 2. Async accept (Phase::Accepted still shows pending, then next poll completes paired).
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_clone = polls.clone();
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_clone = accepted.clone();
+        let async_accept_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(move |ask, _| match ask {
+                "share" => Ok(json!({"answer": "share", "info": {"pairing": true}})),
+                "pair_accept" => {
+                    accepted_clone.store(true, Ordering::SeqCst);
+                    Ok(json!({"answer": "share", "info": {
+                        "pairing": false,
+                        "pending": {"name": "Pixel", "fingerprint": "cd", "code": "654 321", "seconds": 58}
+                    }}))
+                }
+                "remote_view" => {
+                    if accepted_clone.load(Ordering::SeqCst) {
+                        Ok(
+                            json!({"answer": "share", "info": {"pairing": false, "closed_reason": "paired"}}),
+                        )
+                    } else if polls_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                        // First poll hits a transient transport error; pairing must survive it.
+                        Err(BackendError::Transport("busy".into()))
+                    } else {
+                        Ok(json!({"answer": "share", "info": {
+                            "pairing": false,
+                            "pending": {"name": "Pixel", "fingerprint": "cd", "code": "654 321", "seconds": 59}
+                        }}))
+                    }
+                }
+                _ => Ok(json!({"answer": "refused", "reason": "unexpected"})),
+            }),
+        });
+        let pairing = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(async_accept_pipe),
+            "win11".into(),
+            60,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let mut state = pairing.watch();
+        while pairing.now().waiting.is_none() {
+            state.changed().await.unwrap();
+        }
+        pairing.answer(Answer::Accept).await;
+        while pairing.now().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert_eq!(pairing.now().ended.as_deref(), Some("paired"));
+
+        // 3. Missing closed_reason on pair_accept must not falsely report "paired".
+        let ambiguous_accept_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|ask, _| match ask {
+                "share" => Ok(json!({"answer": "share", "info": {
+                    "pairing": false,
+                    "pending": {"name": "Pixel", "fingerprint": "cd", "code": "111 222", "seconds": 50}
+                }})),
+                "pair_accept" => Ok(json!({"answer": "share", "info": {"pairing": false}})),
+                _ => Ok(json!({"answer": "share", "info": {"pairing": false}})),
+            }),
+        });
+        let pairing = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(ambiguous_accept_pipe),
+            "win11".into(),
+            60,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let mut state = pairing.watch();
+        pairing.answer(Answer::Accept).await;
+        while pairing.now().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert_ne!(pairing.now().ended.as_deref(), Some("paired"));
+
+        // 4. Decline and explicit Close.
+        let decline_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|ask, _| match ask {
+                "share" => Ok(json!({"answer": "share", "info": {
+                    "pairing": false,
+                    "pending": {"name": "Pixel", "fingerprint": "cd", "code": "111 222", "seconds": 50}
+                }})),
+                "pair_decline" => Ok(
+                    json!({"answer": "share", "info": {"pairing": false, "closed_reason": "declined"}}),
+                ),
+                _ => Ok(json!({"answer": "share", "info": {"pairing": false}})),
+            }),
+        });
+        let pairing = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(decline_pipe.clone()),
+            "win11".into(),
+            60,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let mut state = pairing.watch();
+        pairing.answer(Answer::Decline).await;
+        while pairing.now().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert_eq!(pairing.now().ended.as_deref(), Some("declined"));
+        assert!(
+            decline_pipe
+                .seen
+                .lock()
+                .await
+                .iter()
+                .any(|s| s == "pair_decline")
+        );
+
+        // 5. Persistent poll errors attempt pair_close before failing; Drop also calls pair_close.
+        let failing_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|ask, _| match ask {
+                "share" => Ok(json!({"answer": "share", "info": {"pairing": true}})),
+                "remote_view" => Err(BackendError::Transport("pipe disconnected".into())),
+                "pair_close" => Ok(
+                    json!({"answer": "share", "info": {"pairing": false, "closed_reason": "asked"}}),
+                ),
+                _ => Ok(json!({"answer": "refused", "reason": "unexpected"})),
+            }),
+        });
+        let pairing = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(failing_pipe.clone()),
+            "win11".into(),
+            60,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let mut state = pairing.watch();
+        while pairing.now().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert!(
+            pairing
+                .now()
+                .ended
+                .as_deref()
+                .unwrap_or("")
+                .contains("pipe disconnected")
+        );
+        assert!(
+            failing_pipe
+                .seen
+                .lock()
+                .await
+                .iter()
+                .any(|s| s == "pair_close")
+        );
+
+        let drop_pipe = Arc::new(QueuePipe {
+            seen: Mutex::default(),
+            calls: AtomicUsize::new(0),
+            handler: Box::new(|ask, _| match ask {
+                "share" | "remote_view" => {
+                    Ok(json!({"answer": "share", "info": {"pairing": true}}))
+                }
+                "pair_close" => Ok(
+                    json!({"answer": "share", "info": {"pairing": false, "closed_reason": "asked"}}),
+                ),
+                _ => Ok(json!({"answer": "refused", "reason": "unexpected"})),
+            }),
+        });
+        let pairing = Pairing::open_windows_with_poll(
+            WindowsGuesthouseProvider::with_transport(drop_pipe.clone()),
+            "win11".into(),
+            60,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let mut state = pairing.watch();
+        drop(pairing);
+        while state.borrow().ended.is_none() {
+            state.changed().await.unwrap();
+        }
+        assert!(
+            drop_pipe
+                .seen
+                .lock()
+                .await
+                .iter()
+                .any(|s| s == "pair_close")
+        );
     }
 }

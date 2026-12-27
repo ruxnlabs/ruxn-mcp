@@ -17,6 +17,10 @@ use crate::{BackendError, BackendResult};
 
 pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\guesthouse";
 const CONTROL_PROTOCOL: u32 = 2;
+#[cfg(windows)]
+const PIPE_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_PIPE_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[async_trait]
 pub trait ControlPipeTransport: Send + Sync {
@@ -62,19 +66,76 @@ impl ControlPipeTransport for WindowsControlPipe {
         #[cfg(windows)]
         {
             let pipe = self.pipe_path.clone();
-            tokio::task::spawn_blocking(move || blocking_pipe_exchange(&pipe, &request))
-                .await
-                .map_err(|e| BackendError::Transport(format!("control pipe join error: {e}")))?
+            tokio::time::timeout(
+                PIPE_ASK_TIMEOUT,
+                tokio::task::spawn_blocking(move || blocking_pipe_exchange(&pipe, &request)),
+            )
+            .await
+            .map_err(|_| {
+                BackendError::Timeout(format!("control pipe '{}' timed out", self.pipe_path))
+            })?
+            .map_err(|e| BackendError::Transport(format!("control pipe join error: {e}")))?
         }
     }
+}
+
+fn validate_pipe_path(pipe_path: &str) -> BackendResult<()> {
+    let lower = pipe_path.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| lower.strip_prefix(r"\\?\pipe\"))
+        .ok_or_else(|| {
+            BackendError::InvalidInput(format!(
+                "pipe path '{pipe_path}' must be a local Windows named pipe under \\\\.\\pipe\\"
+            ))
+        })?;
+    if rest.is_empty()
+        || rest.contains('\\')
+        || rest.contains('/')
+        || rest.contains('\0')
+        || rest.contains("..")
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid Windows named pipe path '{pipe_path}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    limit: usize,
+    pipe_path: &str,
+) -> BackendResult<String> {
+    use std::io::{BufRead, Read};
+    let mut buf = Vec::new();
+    let n = reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| BackendError::Transport(format!("read pipe '{pipe_path}': {e}")))?;
+    if n == 0 {
+        return Err(BackendError::Transport(format!(
+            "pipe '{pipe_path}' closed without response"
+        )));
+    }
+    if buf.len() > limit {
+        return Err(BackendError::Transport(format!(
+            "pipe '{pipe_path}' response exceeded {limit} bytes"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| BackendError::Transport(format!("invalid UTF-8 from '{pipe_path}': {e}")))
 }
 
 #[cfg(windows)]
 fn blocking_pipe_exchange(pipe_path: &str, request: &Value) -> BackendResult<Value> {
     use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::io::{BufReader, ErrorKind, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
+
+    validate_pipe_path(pipe_path)?;
 
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -120,15 +181,7 @@ fn blocking_pipe_exchange(pipe_path: &str, request: &Value) -> BackendResult<Val
         .map_err(|e| BackendError::Transport(format!("write pipe '{pipe_path}': {e}")))?;
 
     let mut reader = BufReader::new(file);
-    let mut resp = String::new();
-    let n = reader
-        .read_line(&mut resp)
-        .map_err(|e| BackendError::Transport(format!("read pipe '{pipe_path}': {e}")))?;
-    if n == 0 {
-        return Err(BackendError::Transport(format!(
-            "pipe '{pipe_path}' closed without response"
-        )));
-    }
+    let resp = read_bounded_line(&mut reader, MAX_PIPE_RESPONSE_BYTES, pipe_path)?;
     serde_json::from_str(&resp)
         .map_err(|e| BackendError::Transport(format!("invalid JSON from '{pipe_path}': {e}")))
 }
@@ -161,6 +214,8 @@ struct PipeSnapshot {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WindowsShareInfo {
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
@@ -197,7 +252,13 @@ fn parse_share_answer(val: Value) -> BackendResult<WindowsShareInfo> {
             "unexpected response to remote view request".into(),
         ));
     }
-    let info = val.get("info").cloned().unwrap_or_else(|| json!({}));
+    let info = val
+        .get("info")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| {
+            BackendError::Transport("remote view response missing info object".into())
+        })?;
     serde_json::from_value(info)
         .map_err(|e| BackendError::Transport(format!("parse remote view info: {e}")))
 }
@@ -223,10 +284,6 @@ impl WindowsGuesthouseProvider {
     }
 
     pub async fn is_available(&self) -> bool {
-        #[cfg(not(windows))]
-        if std::env::var_os("GUESTHOUSE_PIPE").is_none() {
-            return false;
-        }
         self.status_machines().await.is_ok()
     }
 
@@ -252,7 +309,18 @@ impl WindowsGuesthouseProvider {
                 "unexpected response to status".into(),
             ));
         }
-        let machines_val = val.get("machines").cloned().unwrap_or_else(|| json!([]));
+        if val.get("protocol").and_then(Value::as_u64) != Some(u64::from(CONTROL_PROTOCOL)) {
+            return Err(BackendError::Provider(
+                "Guesthouse service uses an unsupported control pipe protocol version".into(),
+            ));
+        }
+        let machines_val = val
+            .get("machines")
+            .filter(|v| v.is_array())
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::Transport("status response missing machines array".into())
+            })?;
         serde_json::from_value(machines_val)
             .map_err(|e| BackendError::Transport(format!("parse status machines: {e}")))
     }
@@ -272,10 +340,11 @@ impl WindowsGuesthouseProvider {
                 "unexpected response to mcp_screen request".into(),
             ));
         }
-        val.get("pipe")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| BackendError::Transport("mcp_screen response missing pipe name".into()))
+        let pipe = val.get("pipe").and_then(Value::as_str).ok_or_else(|| {
+            BackendError::Transport("mcp_screen response missing pipe name".into())
+        })?;
+        validate_pipe_path(pipe)?;
+        Ok(pipe.to_owned())
     }
 
     pub async fn power(&self, name: &str, action: PowerAction) -> BackendResult<PowerResponse> {
@@ -429,6 +498,10 @@ impl WindowsGuesthouseProvider {
     }
 }
 
+fn is_valid_fingerprint(fp: &str) -> bool {
+    !fp.is_empty() && fp.len() <= 128 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Fills a Windows VM's `DisplayEndpoint` with the guest host's fingerprint and this PC's LAN
 /// address so `human_takeover` produces a link another device on the network can verify and reach.
 pub fn enrich_windows_endpoint(
@@ -438,13 +511,16 @@ pub fn enrich_windows_endpoint(
 ) {
     if let Some(fp) = info
         .and_then(|s| s.fingerprint.as_deref())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_fingerprint(s))
     {
-        ep.fingerprint = Some(fp.to_owned());
+        ep.fingerprint = Some(fp.to_ascii_lowercase());
     }
-    let port = info
-        .and_then(|s| s.port)
-        .or_else(|| ep.addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()));
+    let port = info.and_then(|s| s.port).filter(|&p| p > 0).or_else(|| {
+        ep.addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse().ok())
+            .filter(|&p| p > 0)
+    });
     if ep.lan_addr.is_none()
         && let (Some(ip), Some(port)) = (lan_ip, port)
     {
@@ -642,5 +718,124 @@ mod tests {
         assert_eq!(seen[0]["ask"], "share");
         assert_eq!(seen[0]["pairing"], true);
         assert_eq!(seen[0]["pairing_seconds"], 300);
+    }
+
+    #[test]
+    fn enrich_windows_endpoint_rejects_non_hex_fingerprint_and_zero_port() {
+        let mut ep = DisplayEndpoint {
+            addr: "127.0.0.1:7792".into(),
+            lan_addr: None,
+            fingerprint: None,
+            state_dir: None,
+            placement: Some("mirror".into()),
+            relay: None,
+            relay_token: None,
+            relay_tls: None,
+            relay_tls_fp: None,
+        };
+        let invalid = WindowsShareInfo {
+            state: Some("listening".into()),
+            port: Some(0),
+            fingerprint: Some("deadbeef&extra=1".into()),
+            pairing: false,
+            pending: None,
+            closed_reason: None,
+            reason: None,
+        };
+        enrich_windows_endpoint(
+            &mut ep,
+            Some(&invalid),
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                0xfe80, 0, 0, 0, 0, 0, 0, 1,
+            ))),
+        );
+        assert_eq!(ep.fingerprint, None);
+        assert_eq!(ep.lan_addr.as_deref(), Some("[fe80::1]:7792"));
+
+        let valid_upper = WindowsShareInfo {
+            fingerprint: Some("ABCDEF0123456789".into()),
+            ..Default::default()
+        };
+        enrich_windows_endpoint(&mut ep, Some(&valid_upper), None);
+        assert_eq!(ep.fingerprint.as_deref(), Some("abcdef0123456789"));
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_pipe_answers_and_bad_protocol_versions() {
+        for bad_share in [
+            json!({"answer": "share"}),
+            json!({"answer": "share", "info": null}),
+            json!({"answer": "share", "info": []}),
+            json!({"answer": "ok"}),
+        ] {
+            let pipe = Arc::new(MockPipe {
+                seen: Mutex::default(),
+                reply: bad_share,
+            });
+            assert!(
+                WindowsGuesthouseProvider::with_transport(pipe)
+                    .remote_view("win11")
+                    .await
+                    .is_err()
+            );
+        }
+
+        for bad_status in [
+            json!({"answer": "status", "protocol": 3, "machines": []}),
+            json!({"answer": "status", "machines": []}),
+            json!({"answer": "status", "protocol": 2}),
+        ] {
+            let pipe = Arc::new(MockPipe {
+                seen: Mutex::default(),
+                reply: bad_status,
+            });
+            assert!(
+                WindowsGuesthouseProvider::with_transport(pipe)
+                    .list_all_targets()
+                    .await
+                    .is_err()
+            );
+        }
+
+        let bad_screen_pipe = Arc::new(MockPipe {
+            seen: Mutex::default(),
+            reply: json!({"answer": "mcp_screen", "pipe": r"\\other-host\pipe\guesthouse"}),
+        });
+        assert!(
+            WindowsGuesthouseProvider::with_transport(bad_screen_pipe)
+                .mcp_screen_pipe("win11")
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_local_pipe_paths_and_caps_response_line_size() {
+        assert!(validate_pipe_path(r"\\.\pipe\guesthouse").is_ok());
+        assert!(validate_pipe_path(r"\\.\pipe\guesthouse-mcp-0123456789abcdef").is_ok());
+        for bad in [
+            "",
+            r"\\.\pipe\",
+            r"\\other-host\pipe\guesthouse",
+            r"C:\Windows\System32\cmd.exe",
+            r"\\.\pipe\..\guesthouse",
+            r"\\.\pipe\sub\name",
+        ] {
+            assert!(validate_pipe_path(bad).is_err(), "expected error for {bad}");
+        }
+
+        let mut ok_reader = std::io::Cursor::new(b"{\"answer\":\"ok\"}\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut ok_reader, 64, "mock").unwrap(),
+            "{\"answer\":\"ok\"}\n"
+        );
+
+        let mut eof_reader = std::io::Cursor::new(b"".as_slice());
+        assert!(read_bounded_line(&mut eof_reader, 64, "mock").is_err());
+
+        let huge = vec![b'a'; 128];
+        let mut huge_reader = std::io::Cursor::new(huge.as_slice());
+        let err = read_bounded_line(&mut huge_reader, 64, "mock").unwrap_err();
+        assert!(err.to_string().contains("exceeded 64 bytes"), "{err}");
     }
 }
