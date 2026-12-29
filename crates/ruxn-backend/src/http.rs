@@ -1,7 +1,7 @@
 //! `HttpFleetBackend`: maps every `Backend` operation 1:1 to `/v1/...` HTTP endpoints.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
@@ -12,17 +12,23 @@ use ruxn_api::{
     DEFAULT_CP_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS, ExecRedactor, ExecRequest, ExecResponse,
     GpuShareResponse, HEADER_CAPTURE_US, HEADER_DISPLAY_HEIGHT, HEADER_DISPLAY_WIDTH,
     HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY, ImageFormat, InputRequest, InputResponse,
-    MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse, ResizeRequest, ResizeResponse,
-    ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest,
-    StreamTokenResponse, Target, sanitize_cp_response, scrub_explicit_secrets,
+    LensReportRequest, LensReportResponse, LensTimelineRequest, LensTimelineResponse,
+    MAX_LENS_RESPONSE_BYTES, MAX_LENS_TIMEOUT_MS, MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse,
+    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
+    StreamTokenRequest, StreamTokenResponse, Target, sanitize_cp_response, scrub_explicit_secrets,
     validate_clipboard_request, validate_cp_request, validate_cp_response, validate_exec_request,
-    validate_identifier, validate_input_request, validate_resize_request,
-    validate_screenshot_params, validate_snapshot_request, validate_step_request,
+    validate_identifier, validate_input_request, validate_lens_report_request,
+    validate_lens_timeline_request, validate_resize_request, validate_screenshot_params,
+    validate_snapshot_request, validate_step_request,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::providers::guesthouse_agent::normalize_exec_response_for;
+use crate::providers::lens::{
+    remaining_until, sanitize_and_validate_http_report, sanitize_and_validate_http_timeline,
+    sanitize_lens_http_error,
+};
 use crate::{Backend, BackendError, BackendResult, ProviderStatus};
 
 const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
@@ -165,7 +171,9 @@ impl HttpFleetBackend {
         }
         if let Some(b) = body {
             let encoded = serde_json::to_vec(b).map_err(|e| {
-                let fallback = if opts.redactor.is_path_redacted() {
+                let fallback = if opts.redactor.is_lens_strict() {
+                    "failed to serialize Lens request"
+                } else if opts.redactor.is_path_redacted() {
                     "failed to serialize json request during copy (<redacted>)"
                 } else {
                     "failed to serialize json request during exec (<redacted>)"
@@ -183,11 +191,19 @@ impl HttpFleetBackend {
             return Err(BackendError::Timeout(expired_msg.into()));
         }
         let resp = req.send().await.map_err(|e| {
-            let fallback = match (opts.redactor.is_path_redacted(), e.is_timeout()) {
-                (true, true) => "http request timed out during copy (<redacted>)",
-                (true, false) => "http request failed during copy (<redacted>)",
-                (false, true) => "http request timed out during exec (<redacted>)",
-                (false, false) => "http request failed during exec (<redacted>)",
+            let fallback = if opts.redactor.is_lens_strict() {
+                if e.is_timeout() {
+                    "remote Lens request timed out"
+                } else {
+                    "remote Lens request failed"
+                }
+            } else {
+                match (opts.redactor.is_path_redacted(), e.is_timeout()) {
+                    (true, true) => "http request timed out during copy (<redacted>)",
+                    (true, false) => "http request failed during copy (<redacted>)",
+                    (false, true) => "http request timed out during exec (<redacted>)",
+                    (false, false) => "http request failed during exec (<redacted>)",
+                }
             };
             let raw = scrub_explicit_secrets(&format!("http request failed: {e}"), &api_secrets);
             let msg = opts.redactor.sanitize_peer_error(&raw, fallback);
@@ -202,7 +218,9 @@ impl HttpFleetBackend {
             read_bounded_body_redacted(resp, opts.max_body_bytes, opts.redactor, &api_secrets)
                 .await?;
         serde_json::from_slice::<R>(&bytes).map_err(|e| {
-            let fallback = if opts.redactor.is_path_redacted() {
+            let fallback = if opts.redactor.is_lens_strict() {
+                "invalid JSON response from remote Lens endpoint"
+            } else if opts.redactor.is_path_redacted() {
                 "failed to decode json response during copy (<redacted>)"
             } else {
                 "failed to decode json response during exec (<redacted>)"
@@ -310,6 +328,57 @@ impl HttpFleetBackend {
         .await
     }
 
+    /// Resolves `id` to the canonical fleet `target.id` via `GET /v1/targets` (matching exact id
+    /// first, then unique name) under the shared Lens `deadline`. Falls back to `id` only when
+    /// the server does not implement `GET /v1/targets` (404/405/501), still requiring strict
+    /// `resp.target_id == canonical_id` on the response.
+    async fn resolve_lens_target_id_within(
+        &self,
+        id: &str,
+        deadline: Instant,
+        pre_send_deadline: tokio::time::Instant,
+        redactor: &ExecRedactor,
+    ) -> BackendResult<String> {
+        let remaining = remaining_until(deadline)?;
+        let secrets = self.api_key_secrets();
+        let res = self
+            .json_call_with_options::<(), Vec<Target>>(
+                Method::GET,
+                "/v1/targets",
+                None,
+                JsonCallOptions {
+                    idempotent: false,
+                    allow_redirects: false,
+                    timeout: Some(remaining),
+                    max_body_bytes: MAX_FLEET_JSON_RESPONSE_BYTES,
+                    redactor,
+                    pre_send_deadline: Some((pre_send_deadline, "lens request timed out")),
+                },
+            )
+            .await;
+        let targets = match res {
+            Ok(list) => list,
+            Err(BackendError::NotFound(_) | BackendError::NotSupported(_)) => {
+                return Ok(id.to_owned());
+            }
+            Err(BackendError::Provider(ref msg)) if msg.starts_with("HTTP 405") => {
+                return Ok(id.to_owned());
+            }
+            Err(err) => return Err(sanitize_lens_http_error(err, &secrets)),
+        };
+        if let Some(exact) = targets.iter().find(|t| t.id == id) {
+            return Ok(exact.id.clone());
+        }
+        let name_matches: Vec<&Target> = targets.iter().filter(|t| t.name == id).collect();
+        match name_matches.len() {
+            0 => Err(BackendError::NotFound(format!("target '{id}' not found"))),
+            1 => Ok(name_matches[0].id.clone()),
+            _ => Err(BackendError::Conflict(format!(
+                "target name '{id}' is ambiguous; use its machine id"
+            ))),
+        }
+    }
+
     async fn empty_call<B: Serialize>(
         &self,
         method: Method,
@@ -357,7 +426,9 @@ async fn read_bounded_body_redacted(
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         if e.is_timeout() {
-            let msg = if redactor.is_path_redacted() {
+            let msg = if redactor.is_lens_strict() {
+                "remote Lens request timed out"
+            } else if redactor.is_path_redacted() {
                 "http request timed out during copy (<redacted>)"
             } else if redactor.has_secrets() {
                 "http request timed out during exec (<redacted>)"
@@ -366,7 +437,9 @@ async fn read_bounded_body_redacted(
             };
             BackendError::Timeout(msg.into())
         } else {
-            let fallback = if redactor.is_path_redacted() {
+            let fallback = if redactor.is_lens_strict() {
+                "remote Lens request failed"
+            } else if redactor.is_path_redacted() {
                 "http request failed during copy (<redacted>)"
             } else {
                 "http request failed during exec (<redacted>)"
@@ -457,7 +530,9 @@ async fn map_error_status_redacted(
     let (body_text, truncated, timed_out) =
         read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
     if timed_out {
-        let timeout_msg = if redactor.is_path_redacted() {
+        let timeout_msg = if redactor.is_lens_strict() {
+            "remote Lens request timed out"
+        } else if redactor.is_path_redacted() {
             "remote copy timed out (<redacted>)"
         } else if redactor.has_secrets() {
             "remote exec timed out (<redacted>)"
@@ -466,7 +541,16 @@ async fn map_error_status_redacted(
         };
         return Err(BackendError::Timeout(timeout_msg.into()));
     }
-    let msg = if redactor.is_restricted() {
+    let msg = if redactor.is_lens_strict() {
+        if truncated {
+            status.to_string()
+        } else if let Some(raw_msg) = parse_api_error_message(&body_text) {
+            let no_keys = scrub_explicit_secrets(&raw_msg, api_secrets);
+            redactor.sanitize_peer_error(&no_keys, &status.to_string())
+        } else {
+            status.to_string()
+        }
+    } else if redactor.is_restricted() {
         // Never echo arbitrary HTTP error body bytes when stdin/env is present, or path-like
         // peer diagnostics on cp; truncated/incomplete bodies always use static fallbacks.
         let fallback = if redactor.is_path_redacted() {
@@ -868,6 +952,76 @@ impl Backend for HttpFleetBackend {
         Ok(resp)
     }
 
+    async fn lens_timeline(
+        &self,
+        id: &str,
+        req: LensTimelineRequest,
+    ) -> BackendResult<LensTimelineResponse> {
+        validate_identifier("target", id)?;
+        validate_lens_timeline_request(&req)?;
+        let budget = Duration::from_millis(MAX_LENS_TIMEOUT_MS);
+        let deadline = Instant::now() + budget;
+        let pre_send_deadline = tokio::time::Instant::now() + budget;
+        let redactor = ExecRedactor::for_lens();
+        let secrets = self.api_key_secrets();
+        let canonical_id = self
+            .resolve_lens_target_id_within(id, deadline, pre_send_deadline, &redactor)
+            .await?;
+        let remaining = remaining_until(deadline)?;
+        let resp: LensTimelineResponse = self
+            .json_call_with_options(
+                Method::POST,
+                &format!("/v1/targets/{canonical_id}/lens/timeline"),
+                Some(&req),
+                JsonCallOptions {
+                    idempotent: false,
+                    allow_redirects: false,
+                    timeout: Some(remaining),
+                    max_body_bytes: MAX_LENS_RESPONSE_BYTES,
+                    redactor: &redactor,
+                    pre_send_deadline: Some((pre_send_deadline, "lens request timed out")),
+                },
+            )
+            .await
+            .map_err(|e| sanitize_lens_http_error(e, &secrets))?;
+        sanitize_and_validate_http_timeline(resp, &canonical_id, &req)
+    }
+
+    async fn lens_report(
+        &self,
+        id: &str,
+        req: LensReportRequest,
+    ) -> BackendResult<LensReportResponse> {
+        validate_identifier("target", id)?;
+        validate_lens_report_request(&req)?;
+        let budget = Duration::from_millis(MAX_LENS_TIMEOUT_MS);
+        let deadline = Instant::now() + budget;
+        let pre_send_deadline = tokio::time::Instant::now() + budget;
+        let redactor = ExecRedactor::for_lens();
+        let secrets = self.api_key_secrets();
+        let canonical_id = self
+            .resolve_lens_target_id_within(id, deadline, pre_send_deadline, &redactor)
+            .await?;
+        let remaining = remaining_until(deadline)?;
+        let resp: LensReportResponse = self
+            .json_call_with_options(
+                Method::POST,
+                &format!("/v1/targets/{canonical_id}/lens/report"),
+                Some(&req),
+                JsonCallOptions {
+                    idempotent: false,
+                    allow_redirects: false,
+                    timeout: Some(remaining),
+                    max_body_bytes: MAX_LENS_RESPONSE_BYTES,
+                    redactor: &redactor,
+                    pre_send_deadline: Some((pre_send_deadline, "lens request timed out")),
+                },
+            )
+            .await
+            .map_err(|e| sanitize_lens_http_error(e, &secrets))?;
+        sanitize_and_validate_http_report(resp, &canonical_id, &req)
+    }
+
     async fn status_summary(&self) -> ProviderStatus {
         ProviderStatus {
             backend_name: "http-fleet".into(),
@@ -894,5 +1048,39 @@ mod tests {
         let cp_timeout = agent_http_timeout(DEFAULT_CP_TIMEOUT_MS);
         assert_eq!(cp_timeout, Duration::from_secs(150));
         assert!(cp_timeout > Duration::from_millis(DEFAULT_CP_TIMEOUT_MS));
+    }
+
+    #[tokio::test]
+    async fn lens_error_body_read_timeout_returns_timeout_without_leaking() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        });
+
+        let client = Client::builder()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{addr}/v1/targets"))
+            .send()
+            .await
+            .unwrap();
+        let err = map_error_status_redacted(resp, &ExecRedactor::for_lens(), &["secret-key"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Timeout(_)), "{err:?}");
+        assert_eq!(err.to_string(), "timeout: remote Lens request timed out");
+        server.abort();
     }
 }

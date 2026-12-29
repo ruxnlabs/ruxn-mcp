@@ -676,6 +676,22 @@ fn timeline_byte_cap_updates_and_synthesizes_pagination_offset_for_local_and_fle
             }
         })
     };
+    let make_struct_event = |n: u64| LensEvent {
+        id: format!("h4101-{n}"),
+        ts_ns: 1_798_421_100_000_000_000u64 + n,
+        guest_ts_ns: None,
+        source: LensEventSource::Host,
+        vm: "work".into(),
+        kind: "gpu.present".into(),
+        pid: None,
+        proc: None,
+        data: json!({
+            "layer": "present_token",
+            "context": 2,
+            "token": [1, 0, n],
+            "note": "x".repeat(120),
+        }),
+    };
 
     let pinned = tempfile::tempfile().unwrap();
     let identity = FileIdentity::from_metadata(&pinned.metadata().unwrap());
@@ -794,6 +810,147 @@ fn timeline_byte_cap_updates_and_synthesizes_pagination_offset_for_local_and_fle
     );
     assert_eq!(synth_step.arguments["target_id"], json!("vm-1"));
     assert_eq!(synth_step.arguments["run_id"], json!("run-001"));
+
+    // 3. Fleet HTTP path with 600 events and stale pagination step (offset=525):
+    let fleet_raw = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1000,
+            matched_events: 1000,
+            returned_events: 600,
+            truncated: true,
+            ..LensTimelineSummary::default()
+        },
+        events: (1..=600u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "kind": "gpu.present",
+                "limit": MAX_LENS_TIMELINE_LIMIT,
+                "offset": 525
+            }),
+            reason: "Fetch next page".into(),
+        }],
+    };
+    let fleet_resp = sanitize_and_validate_http_timeline(fleet_raw, "vm-1", &req).unwrap();
+    assert!(!fleet_resp.events.is_empty() && fleet_resp.events.len() < 500);
+    assert!(fleet_resp.truncated);
+    assert!(fleet_resp.summary.truncated);
+    assert_eq!(fleet_resp.summary.returned_events, fleet_resp.events.len());
+    assert!(serialized_pretty_len(&fleet_resp).unwrap() <= MAX_LENS_RESPONSE_BYTES);
+    let fleet_step = fleet_resp
+        .next
+        .iter()
+        .find(|s| {
+            classify_timeline_step(s, &req, None, Some(req_offset as usize))
+                == TimelineStepKind::ForwardPagination
+        })
+        .expect("updated fleet pagination step");
+    assert_eq!(
+        fleet_step.arguments["offset"],
+        json!(req_offset as usize + fleet_resp.events.len())
+    );
+
+    // 4. Stale pagination step is dropped if req_offset + returned_events > MAX_LENS_OFFSET.
+    let max_offset_req = LensTimelineRequest {
+        limit: Some(MAX_LENS_TIMELINE_LIMIT),
+        offset: Some(MAX_LENS_OFFSET),
+        ..LensTimelineRequest::default()
+    };
+    let fleet_at_cap = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 600,
+            matched_events: 600,
+            returned_events: 600,
+            truncated: false,
+            ..LensTimelineSummary::default()
+        },
+        events: (1..=600u64).map(make_struct_event).collect(),
+        truncated: false,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "offset": MAX_LENS_OFFSET
+            }),
+            reason: "Stale page".into(),
+        }],
+    };
+    let cap_resp =
+        sanitize_and_validate_http_timeline(fleet_at_cap, "vm-1", &max_offset_req).unwrap();
+    assert!(!cap_resp.events.is_empty());
+    assert!(
+        !cap_resp.next.iter().any(|s| {
+            classify_timeline_step(s, &max_offset_req, None, Some(MAX_LENS_OFFSET as usize))
+                == TimelineStepKind::ForwardPagination
+        }),
+        "pagination offset exceeding MAX_LENS_OFFSET must be dropped: {:?}",
+        cap_resp.next
+    );
+
+    // 5. Stale forward pagination step is dropped if byte cap leaves 0 events (no loop).
+    let huge_event = LensEvent {
+        id: "h4101-1".into(),
+        ts_ns: 1_798_421_100_000_000_001u64,
+        guest_ts_ns: None,
+        source: LensEventSource::Host,
+        vm: "work".into(),
+        kind: "gpu.present".into(),
+        pid: None,
+        proc: None,
+        data: json!({ "blob": "a".repeat(MAX_LENS_RESPONSE_BYTES + 1024) }),
+    };
+    let fleet_huge = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 10,
+            matched_events: 10,
+            returned_events: 1,
+            truncated: true,
+            ..LensTimelineSummary::default()
+        },
+        events: vec![huge_event],
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "kind": "gpu.present",
+                "offset": 26
+            }),
+            reason: "Next page".into(),
+        }],
+    };
+    let empty_resp = sanitize_and_validate_http_timeline(fleet_huge, "vm-1", &req).unwrap();
+    assert!(empty_resp.events.is_empty());
+    assert!(empty_resp.truncated);
+    assert!(
+        !empty_resp.next.iter().any(|s| {
+            classify_timeline_step(s, &req, None, Some(req_offset as usize))
+                == TimelineStepKind::ForwardPagination
+        }),
+        "zero-event response must drop forward pagination step to avoid infinite loop: {:?}",
+        empty_resp.next
+    );
+    assert!(serialized_pretty_len(&empty_resp).unwrap() <= MAX_LENS_RESPONSE_BYTES);
 }
 
 #[test]
@@ -815,6 +972,22 @@ fn timeline_pagination_preserves_earlier_pages_centered_around_and_time_filters(
                 "note": "x".repeat(180),
             }
         })
+    };
+    let make_struct_event = |n: u64| LensEvent {
+        id: format!("h10-{n}"),
+        ts_ns: 1_798_421_100_000_000_000u64 + n * 1_000_000,
+        guest_ts_ns: None,
+        source: LensEventSource::Host,
+        vm: "work".into(),
+        kind: "gpu.present".into(),
+        pid: None,
+        proc: None,
+        data: json!({
+            "layer": "present_token",
+            "context": 2,
+            "token": [1, 0, n],
+            "note": "x".repeat(180),
+        }),
     };
 
     let pinned = tempfile::tempfile().unwrap();
@@ -929,6 +1102,42 @@ fn timeline_pagination_preserves_earlier_pages_centered_around_and_time_filters(
         vec![(expected_fwd as u64, ""), (100, ""), (50, "crash.dump")],
         "{local_paged:?}"
     );
+
+    let fleet_paged = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1800,
+            matched_events: 1800,
+            returned_events: 500,
+            truncated: true,
+            ..LensTimelineSummary::default()
+        },
+        events: (601..=1100u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "offset": 1100, "limit": 500}),
+                reason: "Fetch next page of timeline events (700 remaining)".into(),
+            },
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "offset": 100, "limit": 500}),
+                reason: "Fetch earlier page of timeline events (600 before current slice)".into(),
+            },
+        ],
+    };
+    let fleet_paged_out =
+        sanitize_and_validate_http_timeline(fleet_paged, "vm-1", &paged_req).unwrap();
+    assert_eq!(
+        fleet_paged_out.next[0].arguments["offset"],
+        json!(600 + fleet_paged_out.events.len())
+    );
+    assert_eq!(fleet_paged_out.next[1].arguments["offset"], json!(100));
 
     // 3. Centered `--around` uses validated CLI `filters.offset` (650), not 0, so forward
     //    next page resumes at 650 + returned_events and earlier page stays at 150.
@@ -1098,7 +1307,25 @@ fn timeline_exact_cap_offset_growth_preserves_sole_event_and_prunes_empty_self_l
         MAX_LENS_RESPONSE_BYTES
     );
 
-    // Local path: exact-cap offset growth preserves sole event and report hint.
+    // Fleet path: two events dropped to 1, offset 99999 -> 100000 (+1 byte > 128 KiB).
+    let mut fleet_exact = probe.clone();
+    fleet_exact.events.push(LensEvent {
+        id: "h4101-2".into(),
+        ts_ns: 2,
+        guest_ts_ns: None,
+        source: LensEventSource::Host,
+        vm: "work".into(),
+        kind: "proc.output".into(),
+        pid: None,
+        proc: None,
+        data: json!({ "text": "extra" }),
+    });
+    let fleet_out = sanitize_and_validate_http_timeline(fleet_exact, "vm-1", &cap_req).unwrap();
+    assert_eq!(fleet_out.events.len(), 1, "sole event must be preserved");
+    assert!(fleet_out.next.iter().any(|s| s.tool == "lens_report"));
+    assert!(serialized_pretty_len(&fleet_out).unwrap() <= MAX_LENS_RESPONSE_BYTES);
+
+    // Local path: same exact-cap offset growth preserves sole event and report hint.
     let raw_exact = json!({
         "schema_version": 1,
         "command": "timeline",
@@ -1188,8 +1415,42 @@ fn timeline_exact_cap_offset_growth_preserves_sole_event_and_prunes_empty_self_l
     assert_eq!(local_empty.next.len(), 1, "{:?}", local_empty.next);
     assert_eq!(local_empty.next[0].arguments["offset"], json!(3));
 
+    let fleet_empty = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 10,
+            matched_events: 10,
+            returned_events: 0,
+            truncated: false,
+            ..LensTimelineSummary::default()
+        },
+        events: Vec::new(),
+        truncated: false,
+        warnings: Vec::new(),
+        next: vec![
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "limit": 20, "offset": 23}),
+                reason: "Fetch next page of timeline events".into(),
+            },
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "limit": 20, "offset": 3}),
+                reason: "Fetch earlier page of timeline events (23 before current slice)".into(),
+            },
+        ],
+    };
+    let fleet_empty_out =
+        sanitize_and_validate_http_timeline(fleet_empty, "vm-1", &empty_req).unwrap();
+    assert!(fleet_empty_out.events.is_empty());
+    assert_eq!(fleet_empty_out.next.len(), 1, "{:?}", fleet_empty_out.next);
+    assert_eq!(fleet_empty_out.next[0].arguments["offset"], json!(3));
+
     // 3. Mislabelled "Fetch earlier page" self-loop (offset=23 on empty page at offset=23)
-    //    must still be dropped by numeric direction.
+    //    must still be dropped by numeric direction on both local and fleet paths.
     let raw_mislabelled = json!({
         "schema_version": 1,
         "command": "timeline",
@@ -1218,4 +1479,783 @@ fn timeline_exact_cap_offset_growth_preserves_sole_event_and_prunes_empty_self_l
         parse_and_sanitize_timeline(raw_mislabelled, &store, &run, &empty_req, &[]).unwrap();
     assert_eq!(local_misl.next.len(), 1, "{:?}", local_misl.next);
     assert_eq!(local_misl.next[0].arguments["offset"], json!(3));
+
+    let fleet_mislabelled = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 10,
+            matched_events: 10,
+            returned_events: 0,
+            truncated: false,
+            ..LensTimelineSummary::default()
+        },
+        events: Vec::new(),
+        truncated: false,
+        warnings: Vec::new(),
+        next: vec![
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "limit": 20, "offset": 23}),
+                reason: "Fetch earlier page".into(),
+            },
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({"target_id": "vm-1", "run_id": "run-001", "limit": 20, "offset": 3}),
+                reason: "Fetch earlier page".into(),
+            },
+        ],
+    };
+    let fleet_misl =
+        sanitize_and_validate_http_timeline(fleet_mislabelled, "vm-1", &empty_req).unwrap();
+    assert_eq!(fleet_misl.next.len(), 1, "{:?}", fleet_misl.next);
+    assert_eq!(fleet_misl.next[0].arguments["offset"], json!(3));
+}
+
+#[test]
+fn timeline_fleet_centered_terminal_intersected_bounds_last_scope_inline_flags_and_offset_bounds() {
+    let base_ts = 1_798_500_000_000_000_000u64;
+    let make_struct_event = |n: u64| LensEvent {
+        id: format!("h10-{n}"),
+        ts_ns: base_ts + n * 1_000_000,
+        guest_ts_ns: None,
+        source: LensEventSource::Host,
+        vm: "work".into(),
+        kind: "gpu.present".into(),
+        pid: None,
+        proc: None,
+        data: json!({
+            "layer": "present_token",
+            "context": 1,
+            "token": [1, 0, n],
+            "note": "x".repeat(180),
+        }),
+    };
+    let make_raw_event = |n: u64| {
+        json!({
+            "id": format!("h10-{n}"),
+            "ts_ns": base_ts + n * 1_000_000,
+            "guest_ts_ns": null,
+            "source": "host",
+            "vm": "work",
+            "kind": "gpu.present",
+            "pid": null,
+            "proc": null,
+            "data": {
+                "layer": "present_token",
+                "context": 1,
+                "token": [1, 0, n],
+                "note": "x".repeat(180),
+            }
+        })
+    };
+
+    let pinned = tempfile::tempfile().unwrap();
+    let identity = FileIdentity::from_metadata(&pinned.metadata().unwrap());
+    let store = ResolvedVmStore {
+        vm_dir: PathBuf::from("/tmp/store/vms/work"),
+        canonical_vm_dir: PathBuf::from("/tmp/store/vms/work"),
+        store_vm: "work".into(),
+        target_id: "vm-1".into(),
+        machine_id: "vm-1".into(),
+        config_identity: identity.clone(),
+    };
+    let run = ResolvedRun {
+        run_id: "run-001".into(),
+        started_ts_ns: 1,
+        run_dir: PathBuf::from("/tmp/store/vms/work/runs/run-001"),
+        canonical_run_dir: PathBuf::from("/tmp/store/vms/work/runs/run-001"),
+        events_path: PathBuf::from("/tmp/store/vms/work/runs/run-001/events.jsonl"),
+        canonical_events_path: PathBuf::from("/tmp/store/vms/work/runs/run-001/events.jsonl"),
+        events_identity: identity,
+        run_json_bytes: Vec::new(),
+        pinned_events_file: pinned,
+    };
+
+    // 1. Centered fleet terminal slice (800 events, around=h10-780, limit=500 -> offset=300)
+    //    with sole earlier hint offset=0: byte cap trims 500 -> N; forward continuation must
+    //    resume at 300 + N (not 0 + N), while earlier offset=0 is preserved.
+    let term_req = LensTimelineRequest {
+        around: Some("h10-780".into()),
+        window: Some("5s".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let term_fleet = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 800,
+            matched_events: 800,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([base_ts + 1_000_000, base_ts + 800_000_000]),
+            ..LensTimelineSummary::default()
+        },
+        events: (301..=800u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-780",
+                "window": "5s",
+                "limit": 500,
+                "offset": 0
+            }),
+            reason: "Fetch earlier page of timeline events (300 before current slice)".into(),
+        }],
+    };
+    let term_out = sanitize_and_validate_http_timeline(term_fleet, "vm-1", &term_req).unwrap();
+    assert!(!term_out.events.is_empty() && term_out.events.len() < 500);
+    let expected_term_next = 300 + term_out.events.len();
+    assert_eq!(term_out.next.len(), 2, "{:?}", term_out.next);
+    assert_eq!(term_out.next[0].arguments["offset"], json!(0));
+    assert_eq!(
+        term_out.next[1].arguments["offset"],
+        json!(expected_term_next)
+    );
+
+    // 2. Centered fleet with explicit since_ns/until_ns intersected by CLI with around window:
+    //    1,800 events (1ms apart), around=h10-901, window=400ms, limit=500 -> narrowed to
+    //    events 501..=1301 (801 matched), centered at offset=150 (events 651..=1150).
+    let inter_req = LensTimelineRequest {
+        around: Some("h10-901".into()),
+        window: Some("400ms".into()),
+        since_ns: Some(base_ts + 1_000_000),
+        until_ns: Some(base_ts + 1_800_000_000),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let narrowed_since = base_ts + 501_000_000;
+    let narrowed_until = base_ts + 1_301_000_000;
+    let inter_fleet = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1800,
+            matched_events: 801,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([narrowed_since, narrowed_until]),
+            ..LensTimelineSummary::default()
+        },
+        events: (651..=1150u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({
+                    "target_id": "vm-1",
+                    "run_id": "run-001",
+                    "around": "h10-901",
+                    "window": "400ms",
+                    "since_ns": narrowed_since,
+                    "until_ns": narrowed_until,
+                    "limit": 500,
+                    "offset": 650
+                }),
+                reason: "Fetch next page of timeline events (151 remaining)".into(),
+            },
+            LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({
+                    "target_id": "vm-1",
+                    "run_id": "run-001",
+                    "around": "h10-901",
+                    "window": "400ms",
+                    "since_ns": narrowed_since,
+                    "until_ns": narrowed_until,
+                    "limit": 500,
+                    "offset": 0
+                }),
+                reason: "Fetch earlier page of timeline events (150 before current slice)".into(),
+            },
+        ],
+    };
+    let inter_out = sanitize_and_validate_http_timeline(inter_fleet, "vm-1", &inter_req).unwrap();
+    assert!(!inter_out.events.is_empty() && inter_out.events.len() < 500);
+    let expected_inter_next = 150 + inter_out.events.len();
+    assert_eq!(inter_out.next.len(), 2, "{:?}", inter_out.next);
+    assert_eq!(
+        inter_out.next[0].arguments["offset"],
+        json!(expected_inter_next)
+    );
+    assert_eq!(
+        inter_out.next[0].arguments["since_ns"],
+        json!(narrowed_since)
+    );
+    assert_eq!(
+        inter_out.next[0].arguments["until_ns"],
+        json!(narrowed_until)
+    );
+    assert_eq!(inter_out.next[1].arguments["offset"], json!(0));
+
+    // 3. Fleet `last="500ms"` (events 1300..=1800) must NOT treat an unrelated absolute
+    //    `since_ns` hint (event 301, offset=45) as pagination; preserve the unrelated hint
+    //    and synthesize the original `last="500ms"` continuation instead.
+    let last_req = LensTimelineRequest {
+        last: Some("500ms".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let unrelated_since = base_ts + 301_000_000;
+    let last_fleet_unrelated = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1800,
+            matched_events: 501,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([base_ts + 1_300_000_000, base_ts + 1_800_000_000]),
+            ..LensTimelineSummary::default()
+        },
+        events: (1300..=1799u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "since_ns": unrelated_since,
+                "limit": 100,
+                "offset": 45
+            }),
+            reason: "Unrelated earlier absolute window".into(),
+        }],
+    };
+    let last_out =
+        sanitize_and_validate_http_timeline(last_fleet_unrelated, "vm-1", &last_req).unwrap();
+    assert_eq!(last_out.next.len(), 2, "{:?}", last_out.next);
+    assert_eq!(
+        last_out.next[0].arguments["since_ns"],
+        json!(unrelated_since)
+    );
+    assert_eq!(last_out.next[0].arguments["offset"], json!(45));
+    assert_eq!(last_out.next[1].arguments["last"], json!("500ms"));
+    assert_eq!(
+        last_out.next[1].arguments["offset"],
+        json!(last_out.events.len())
+    );
+
+    // Genuine CLI-resolved `since_ns` (1300ms) for `last="500ms"` IS updated in fleet mode.
+    let genuine_since = base_ts + 1_300_000_000;
+    let last_fleet_genuine = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1800,
+            matched_events: 501,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([genuine_since, base_ts + 1_800_000_000]),
+            ..LensTimelineSummary::default()
+        },
+        events: (1300..=1799u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "since_ns": genuine_since,
+                "limit": 500,
+                "offset": 500
+            }),
+            reason: "Fetch next page of timeline events (1 remaining)".into(),
+        }],
+    };
+    let last_gen_out =
+        sanitize_and_validate_http_timeline(last_fleet_genuine, "vm-1", &last_req).unwrap();
+    assert_eq!(last_gen_out.next.len(), 1, "{:?}", last_gen_out.next);
+    assert_eq!(
+        last_gen_out.next[0].arguments["since_ns"],
+        json!(genuine_since)
+    );
+    assert_eq!(
+        last_gen_out.next[0].arguments["offset"],
+        json!(last_gen_out.events.len())
+    );
+
+    // 4. Inline `--flag=value` time filters and unrepresentable `--last 0.5s`:
+    //    valid numeric inline forms are parsed; unrepresentable forms are rejected (never widened).
+    let mut redactions = 0;
+    let mut truncated = false;
+    let inline_steps = rewrite_next_steps(
+        Some(&json!([
+            {
+                "command": "lens timeline --vm=work --events=/srv/e.jsonl --since-ns=1000 --until-ns=5000 --offset=100 --limit=50 --json",
+                "reason": "Numeric inline bounds"
+            },
+            {
+                "command": "lens timeline --vm=work --from=+1s --offset=100 --json",
+                "reason": "Relative inline from must be rejected"
+            },
+            {
+                "command": "lens timeline --vm=work --until=-1s --offset=100 --json",
+                "reason": "Relative inline until must be rejected"
+            },
+            {
+                "command": "lens timeline --vm=work --last 0.5s --offset 100 --json",
+                "reason": "Fractional last must be rejected"
+            },
+            {
+                "command": "lens timeline --vm=work --last=0.5s --offset=100 --json",
+                "reason": "Fractional inline last must be rejected"
+            },
+            {
+                "command": "lens report --id=h5201-2 --pdb-path=<LOCAL_PDB_PATH> --json",
+                "reason": "Inline placeholder pdb path must be skipped"
+            }
+        ])),
+        "vm-1",
+        "run-001",
+        &[],
+        &mut redactions,
+        &mut truncated,
+    );
+    assert_eq!(inline_steps.len(), 1, "{inline_steps:?}");
+    assert_eq!(inline_steps[0].arguments["since_ns"], json!(1000));
+    assert_eq!(inline_steps[0].arguments["until_ns"], json!(5000));
+    assert_eq!(inline_steps[0].arguments["offset"], json!(100));
+    assert_eq!(inline_steps[0].arguments["limit"], json!(50));
+
+    // 5. Impossible nonempty CLI `filters.offset` (matched=1800, raw=500, offset=1800) must
+    //    be rejected and suppress speculative continuation (no offset=2050 or guessed 250).
+    let impossible_req = LensTimelineRequest {
+        around: Some("h10-901".into()),
+        window: Some("5s".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let raw_impossible = json!({
+        "schema_version": 1,
+        "command": "timeline",
+        "vm": "work",
+        "filters": {
+            "around_id": "h10-901",
+            "window_ns": 5_000_000_000u64,
+            "offset": 1800,
+            "limit": 500
+        },
+        "summary": {
+            "total_events_in_file": 1800,
+            "matched_events": 1800,
+            "returned_events": 500,
+            "truncated": true
+        },
+        "events": (1..=500u64).map(make_raw_event).collect::<Vec<_>>(),
+        "warnings": [],
+        "next": []
+    });
+    let imp_out =
+        parse_and_sanitize_timeline(raw_impossible, &store, &run, &impossible_req, &[]).unwrap();
+    assert!(
+        imp_out.next.is_empty(),
+        "impossible filters.offset=1800 with 500 events must suppress speculative continuation: {:?}",
+        imp_out.next
+    );
+
+    // 6. Nonterminal centered fleet page (events 651..=1150 out of 501..=1301) with forward
+    //    hint removed and sole earlier hint offset=0 must NOT infer terminal offset 301 or
+    //    emit speculative continuation; preserve offset=0 only.
+    let nonterminal_fleet = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1800,
+            matched_events: 801,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([narrowed_since, narrowed_until]),
+            ..LensTimelineSummary::default()
+        },
+        events: (651..=1150u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-901",
+                "window": "400ms",
+                "since_ns": narrowed_since,
+                "until_ns": narrowed_until,
+                "limit": 500,
+                "offset": 0
+            }),
+            reason: "Fetch earlier page of timeline events (150 before current slice)".into(),
+        }],
+    };
+    let nonterm_out =
+        sanitize_and_validate_http_timeline(nonterminal_fleet, "vm-1", &inter_req).unwrap();
+    assert_eq!(nonterm_out.next.len(), 1, "{:?}", nonterm_out.next);
+    assert_eq!(nonterm_out.next[0].arguments["offset"], json!(0));
+
+    // 7. Terminal centered fleet recovery must work independently of English reason wording
+    //    ("Earlier events", "Back", or empty string).
+    for custom_reason in ["Earlier events", "Back", ""] {
+        let term_custom = LensTimelineResponse {
+            schema_version: LENS_SCHEMA_VERSION,
+            target_id: "vm-1".into(),
+            vm: "work".into(),
+            run_id: "run-001".into(),
+            summary: LensTimelineSummary {
+                total_events_in_file: 800,
+                matched_events: 800,
+                returned_events: 500,
+                truncated: true,
+                time_range_ns: Some([base_ts + 1_000_000, base_ts + 800_000_000]),
+                ..LensTimelineSummary::default()
+            },
+            events: (301..=800u64).map(make_struct_event).collect(),
+            truncated: true,
+            warnings: Vec::new(),
+            next: vec![LensNextStep {
+                tool: "lens_timeline".into(),
+                arguments: json!({
+                    "target_id": "vm-1",
+                    "run_id": "run-001",
+                    "around": "h10-780",
+                    "window": "5s",
+                    "limit": 500,
+                    "offset": 0
+                }),
+                reason: custom_reason.into(),
+            }],
+        };
+        let custom_out =
+            sanitize_and_validate_http_timeline(term_custom, "vm-1", &term_req).unwrap();
+        assert_eq!(
+            custom_out.next.len(),
+            2,
+            "reason={custom_reason:?}: {:?}",
+            custom_out.next
+        );
+        assert_eq!(custom_out.next[0].arguments["offset"], json!(0));
+        assert_eq!(
+            custom_out.next[1].arguments["offset"],
+            json!(300 + custom_out.events.len())
+        );
+    }
+
+    // 8. Inline report window handling: `--context-window=500ms` maps to `window`, while
+    //    unrepresentable `--window=0.5s` is rejected rather than silently widening context.
+    let mut rep_red = 0;
+    let mut rep_trunc = false;
+    let report_steps = rewrite_next_steps(
+        Some(&json!([
+            {
+                "command": "lens report --vm=work --id=h10-10 --context-window=500ms --context-limit=5 --json",
+                "reason": "Alias context-window"
+            },
+            {
+                "command": "lens report --vm=work --id=h10-10 --window=0.5s --json",
+                "reason": "Fractional window must be rejected"
+            },
+            {
+                "command": "lens report --vm=work --id=h10-10 --context-window=0.5s --json",
+                "reason": "Fractional context-window must be rejected"
+            }
+        ])),
+        "vm-1",
+        "run-001",
+        &[],
+        &mut rep_red,
+        &mut rep_trunc,
+    );
+    assert_eq!(report_steps.len(), 1, "{report_steps:?}");
+    assert_eq!(report_steps[0].arguments["event_id"], json!("h10-10"));
+    assert_eq!(report_steps[0].arguments["window"], json!("500ms"));
+    assert_eq!(report_steps[0].arguments["context_limit"], json!(5));
+
+    // 9. Zero `matched_events` on a nonempty slice must NOT bypass offset validation on either
+    //    local or fleet paths (never inferring offset 1800 -> 2050).
+    let zero_matched_fleet_fwd = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 0,
+            matched_events: 0,
+            returned_events: 500,
+            truncated: true,
+            ..LensTimelineSummary::default()
+        },
+        events: (1..=500u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-901",
+                "window": "5s",
+                "limit": 500,
+                "offset": 2300
+            }),
+            reason: "Fetch next page".into(),
+        }],
+    };
+    let zm_fwd_out =
+        sanitize_and_validate_http_timeline(zero_matched_fleet_fwd, "vm-1", &impossible_req)
+            .unwrap();
+    assert!(
+        zm_fwd_out.next.is_empty(),
+        "zero matched_events with forward offset 2300 must suppress continuation: {:?}",
+        zm_fwd_out.next
+    );
+
+    let zero_matched_fleet_earl = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 0,
+            matched_events: 0,
+            returned_events: 500,
+            truncated: true,
+            ..LensTimelineSummary::default()
+        },
+        events: (1..=500u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-901",
+                "window": "5s",
+                "limit": 500,
+                "offset": 1300
+            }),
+            reason: "Fetch earlier page".into(),
+        }],
+    };
+    let zm_earl_out =
+        sanitize_and_validate_http_timeline(zero_matched_fleet_earl, "vm-1", &impossible_req)
+            .unwrap();
+    assert_eq!(zm_earl_out.next.len(), 1, "{:?}", zm_earl_out.next);
+    assert_eq!(zm_earl_out.next[0].arguments["offset"], json!(1300));
+
+    let raw_zero_matched = json!({
+        "schema_version": 1,
+        "command": "timeline",
+        "vm": "work",
+        "summary": {
+            "total_events_in_file": 0,
+            "matched_events": 0,
+            "returned_events": 500,
+            "truncated": true
+        },
+        "events": (1..=500u64).map(make_raw_event).collect::<Vec<_>>(),
+        "warnings": [],
+        "next": [
+            {
+                "command": "lens timeline --vm work --events /srv/work/events.jsonl --around h10-901 --window 5s --limit 500 --offset 2300 --json",
+                "reason": "Fetch next page"
+            }
+        ]
+    });
+    let zm_local_out =
+        parse_and_sanitize_timeline(raw_zero_matched, &store, &run, &impossible_req, &[]).unwrap();
+    assert!(
+        zm_local_out.next.is_empty(),
+        "local zero matched_events must suppress speculative continuation: {:?}",
+        zm_local_out.next
+    );
+
+    // 10. Leading-anchor start shortcut must also respect `matched_events >= raw_event_count`
+    //     so a contradictory `matched_events == 0` response with `anchor_index < limit / 2`
+    //     never invents a forward continuation from offset 0.
+    let lead_zero_req = LensTimelineRequest {
+        around: Some("h10-10".into()),
+        window: Some("5s".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let lead_zero_fleet = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 0,
+            matched_events: 0,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([base_ts + 1_000_000, base_ts + 500_000_000]),
+            ..LensTimelineSummary::default()
+        },
+        events: (1..=500u64).map(make_struct_event).collect(),
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-10",
+                "window": "5s",
+                "limit": 500,
+                "offset": 500
+            }),
+            reason: "Fetch next page".into(),
+        }],
+    };
+    let lead_zero_out =
+        sanitize_and_validate_http_timeline(lead_zero_fleet, "vm-1", &lead_zero_req).unwrap();
+    assert!(
+        lead_zero_out.next.is_empty(),
+        "leading anchor with contradictory matched_events=0 must suppress forward continuation: {:?}",
+        lead_zero_out.next
+    );
+
+    // 11. Non-terminal centered fleet page with midpoint anchor (`anchor_index == limit / 2`),
+    //     tied final timestamp, and a sole forward hint `700` (1700 matched, slice 201..=700)
+    //     must still resolve offset=200 and advance to `200 + kept_len` (never falsely
+    //     reclassifying `700` as a terminal earlier-page hint for offset=1200).
+    let mid_fwd_req = LensTimelineRequest {
+        around: Some("h10-451".into()),
+        window: Some("5s".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    let mut tied_fwd_events: Vec<LensEvent> = (201..=700u64).map(make_struct_event).collect();
+    tied_fwd_events[499].ts_ns = base_ts + 1_700_000_000;
+    let mid_fwd_fleet = LensTimelineResponse {
+        schema_version: LENS_SCHEMA_VERSION,
+        target_id: "vm-1".into(),
+        vm: "work".into(),
+        run_id: "run-001".into(),
+        summary: LensTimelineSummary {
+            total_events_in_file: 1700,
+            matched_events: 1700,
+            returned_events: 500,
+            truncated: true,
+            time_range_ns: Some([base_ts + 1_000_000, base_ts + 1_700_000_000]),
+            ..LensTimelineSummary::default()
+        },
+        events: tied_fwd_events,
+        truncated: true,
+        warnings: Vec::new(),
+        next: vec![LensNextStep {
+            tool: "lens_timeline".into(),
+            arguments: json!({
+                "target_id": "vm-1",
+                "run_id": "run-001",
+                "around": "h10-451",
+                "window": "5s",
+                "limit": 500,
+                "offset": 700
+            }),
+            reason: "Nächste Seite".into(),
+        }],
+    };
+    let mid_fwd_out =
+        sanitize_and_validate_http_timeline(mid_fwd_fleet, "vm-1", &mid_fwd_req).unwrap();
+    assert!(!mid_fwd_out.events.is_empty() && mid_fwd_out.events.len() < 500);
+    assert_eq!(mid_fwd_out.next.len(), 1, "{:?}", mid_fwd_out.next);
+    assert_eq!(
+        mid_fwd_out.next[0].arguments["offset"],
+        json!(200 + mid_fwd_out.events.len())
+    );
+
+    // 12. Terminal centered slice with midpoint anchor (`anchor_index == limit / 2`) where two
+    //     distinct earlier-page hints `(500, limit=500)` and `(900, limit=100)` independently
+    //     corroborate offset=1000 (1500 matched, slice 1001..=1500): must resolve offset=1000
+    //     regardless of German/English reasons, preserving both earlier hints plus `1000 + kept`.
+    let mid_corrob_req = LensTimelineRequest {
+        around: Some("h10-1251".into()),
+        window: Some("5s".into()),
+        limit: Some(500),
+        ..LensTimelineRequest::default()
+    };
+    for (reason1, reason2) in [
+        ("Vorherige Seite", "Letzte 100"),
+        ("Vorherige Seite", "Fetch earlier page"),
+        ("Fetch earlier page", "Letzte 100"),
+    ] {
+        let mid_corrob_fleet = LensTimelineResponse {
+            schema_version: LENS_SCHEMA_VERSION,
+            target_id: "vm-1".into(),
+            vm: "work".into(),
+            run_id: "run-001".into(),
+            summary: LensTimelineSummary {
+                total_events_in_file: 1500,
+                matched_events: 1500,
+                returned_events: 500,
+                truncated: true,
+                time_range_ns: Some([base_ts + 1_000_000, base_ts + 1_500_000_000]),
+                ..LensTimelineSummary::default()
+            },
+            events: (1001..=1500u64).map(make_struct_event).collect(),
+            truncated: true,
+            warnings: Vec::new(),
+            next: vec![
+                LensNextStep {
+                    tool: "lens_timeline".into(),
+                    arguments: json!({
+                        "target_id": "vm-1",
+                        "run_id": "run-001",
+                        "around": "h10-1251",
+                        "window": "5s",
+                        "limit": 500,
+                        "offset": 500
+                    }),
+                    reason: reason1.into(),
+                },
+                LensNextStep {
+                    tool: "lens_timeline".into(),
+                    arguments: json!({
+                        "target_id": "vm-1",
+                        "run_id": "run-001",
+                        "around": "h10-1251",
+                        "window": "5s",
+                        "limit": 100,
+                        "offset": 900
+                    }),
+                    reason: reason2.into(),
+                },
+            ],
+        };
+        let corrob_out =
+            sanitize_and_validate_http_timeline(mid_corrob_fleet, "vm-1", &mid_corrob_req).unwrap();
+        assert!(!corrob_out.events.is_empty() && corrob_out.events.len() < 500);
+        assert_eq!(
+            corrob_out.next.len(),
+            3,
+            "reasons=({reason1:?}, {reason2:?}): {:?}",
+            corrob_out.next
+        );
+        assert_eq!(corrob_out.next[0].arguments["offset"], json!(500));
+        assert_eq!(corrob_out.next[1].arguments["offset"], json!(900));
+        assert_eq!(
+            corrob_out.next[2].arguments["offset"],
+            json!(1000 + corrob_out.events.len())
+        );
+    }
 }

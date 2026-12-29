@@ -34,6 +34,11 @@ use self::store::{
     stage_verified_run, store_has_bound_or_empty_runs, verify_runs_dir,
 };
 
+pub(crate) use self::sanitize::{
+    sanitize_and_validate_http_report, sanitize_and_validate_http_timeline,
+    sanitize_lens_http_error,
+};
+
 pub(super) const MAX_STORE_META_BYTES: usize = 64 * 1024;
 pub(super) const MAX_EVENTS_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_STAGED_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;

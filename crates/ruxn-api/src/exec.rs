@@ -343,6 +343,7 @@ pub struct ExecRedactor {
     has_stdin: bool,
     has_env: bool,
     redact_paths: bool,
+    lens_strict: bool,
 }
 
 impl fmt::Debug for ExecRedactor {
@@ -351,6 +352,7 @@ impl fmt::Debug for ExecRedactor {
             .field("has_stdin", &self.has_stdin)
             .field("has_env", &self.has_env)
             .field("redact_paths", &self.redact_paths)
+            .field("lens_strict", &self.lens_strict)
             .finish()
     }
 }
@@ -367,6 +369,18 @@ impl ExecRedactor {
             has_stdin: false,
             has_env: false,
             redact_paths: true,
+            lens_strict: false,
+        }
+    }
+
+    /// Creates a redactor for Lens calls that requires strict `ApiErrorBody` JSON objects on HTTP
+    /// errors, scrubs host paths and secrets from diagnostics, and returns static decode errors.
+    pub fn for_lens() -> Self {
+        Self {
+            has_stdin: false,
+            has_env: false,
+            redact_paths: false,
+            lens_strict: true,
         }
     }
 
@@ -383,6 +397,7 @@ impl ExecRedactor {
             has_stdin: stdin.is_some() || stdin_base64.is_some(),
             has_env: !env.is_empty(),
             redact_paths: false,
+            lens_strict: false,
         }
     }
 
@@ -398,8 +413,12 @@ impl ExecRedactor {
         self.redact_paths
     }
 
+    pub fn is_lens_strict(&self) -> bool {
+        self.lens_strict
+    }
+
     pub fn is_restricted(&self) -> bool {
-        self.has_stdin || self.has_env || self.redact_paths
+        self.has_stdin || self.has_env || self.redact_paths || self.lens_strict
     }
 
     /// Sanitizes an untrusted peer diagnostic string.
@@ -407,7 +426,8 @@ impl ExecRedactor {
     /// Whenever `stdin`, `stdin_base64`, or `env` is present on the request, only exact
     /// known-safe compile-time diagnostics pass through; any unrecognized text is replaced
     /// completely with `fallback` (zero peer bytes echoed). For `cp`, path-like diagnostics are
-    /// replaced with `fallback` while preserving clean non-path messages.
+    /// replaced with `fallback` while preserving clean non-path messages. For `lens`, secrets,
+    /// host paths, and control characters are scrubbed inline (falling back to `fallback` if empty).
     pub fn sanitize_peer_error(&self, text: &str, fallback: &str) -> String {
         if self.has_secrets() {
             return known_safe_peer_diagnostic(text)
@@ -416,6 +436,13 @@ impl ExecRedactor {
         }
         if self.redact_paths {
             return sanitize_cp_peer_diagnostic(text, fallback);
+        }
+        if self.lens_strict {
+            let cleaned = crate::redact::sanitize_diagnostic_text(text, &[], &[]);
+            if cleaned.is_empty() {
+                return fallback.to_owned();
+            }
+            return cleaned;
         }
         text.to_owned()
     }

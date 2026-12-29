@@ -410,6 +410,76 @@ paths:
           $ref: "#/components/responses/NotSupported"
         "504":
           $ref: "#/components/responses/Timeout"
+  /v1/targets/{id}/lens/timeline:
+    post:
+      summary: Query a bounded, read-only timeline of Lens events for an authorized VM target
+      description: >-
+        Read-only timeline query over the target's Lens event store. Off by default per VM and requires
+        explicit opt-in (MCP control enabled and Lens recording enabled for the target). Never accepts
+        host paths, store overrides, PDB paths, or CLI command arguments, and never returns host paths,
+        raw dumps, or possible_causes. Responses are capped at 128 KiB.
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LensTimelineRequest"
+      responses:
+        "200":
+          description: Bounded V1 Lens timeline response (no host paths, raw dumps, or possible_causes)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LensTimelineResponse"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "501":
+          $ref: "#/components/responses/NotSupported"
+        "504":
+          $ref: "#/components/responses/Timeout"
+  /v1/targets/{id}/lens/report:
+    post:
+      summary: Fetch a bounded, read-only V1 fact report for a single Lens event
+      description: >-
+        Read-only event report for a single event within an authorized target's Lens run. Off by default
+        per VM and requires explicit opt-in. Never accepts host paths, store overrides, artifacts_dir, or
+        PDB paths, and never returns host paths, raw dumps, or possible_causes. Responses are capped at
+        128 KiB.
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LensReportRequest"
+      responses:
+        "200":
+          description: Bounded V1 Lens event report (no host paths, raw dumps, or possible_causes)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LensReportResponse"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "501":
+          $ref: "#/components/responses/NotSupported"
+        "504":
+          $ref: "#/components/responses/Timeout"
   /v1/gpu-share:
     get:
       summary: Query GPU utilization and VRAM share across running VMs
@@ -448,7 +518,7 @@ components:
           schema:
             $ref: "#/components/schemas/ApiErrorBody"
     Conflict:
-      description: Target MCP control disabled or target name ambiguous
+      description: Target state, MCP policy, or ownership conflict (e.g. MCP disabled, ambiguous VM name, or target changed mid-call)
       content:
         application/json:
           schema:
@@ -475,9 +545,10 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Supported backend features (for example lifecycle, exec, exec_stdin, cp, cp_recursive).
-            Remote clients require exec_stdin before sending exec stdin fields and cp_recursive before
-            sending recursive cp requests so older servers cannot silently ignore them.
+            Supported backend features (for example lifecycle, exec, exec_stdin, cp, cp_recursive,
+            lens_timeline, lens_report). Remote clients require exec_stdin before sending exec stdin
+            fields and cp_recursive before sending recursive cp requests so older servers cannot
+            silently ignore them.
     DisplayInfo:
       type: object
       required: [width, height]
@@ -767,6 +838,256 @@ components:
           items: { type: string }
           default: []
           description: Relative names of entries that were skipped, if any.
+    LensEventSource:
+      type: string
+      enum: [host, guest]
+    LensEvent:
+      type: object
+      additionalProperties: false
+      description: >-
+        Locked V1 Lens JSONL event object (exact 9 fields). Event data is redacted for secrets and
+        never includes possible_causes, host paths, or raw dumps.
+      required: [id, ts_ns, guest_ts_ns, source, vm, kind, pid, proc, data]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^(?:[hg][0-9]+-[0-9]+|e[0-9]+)$"
+        ts_ns: { type: integer, minimum: 0 }
+        guest_ts_ns: { type: [integer, "null"], minimum: 0 }
+        source: { $ref: "#/components/schemas/LensEventSource" }
+        vm: { type: string }
+        kind: { type: string, minLength: 1, maxLength: 64 }
+        pid: { type: [integer, "null"], minimum: 0 }
+        proc: { type: [string, "null"] }
+        data:
+          type: object
+          description: Event-kind-specific V1 fact payload. Never includes possible_causes.
+    LensTimelineRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        Timeline query filters scoped to the authorized target. Never accepts host paths, events file
+        paths, store overrides, artifacts_dir, pdb_path, command, or lenient flags.
+      properties:
+        run_id:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 128
+          description: Specific Lens run id belonging to this target. Omit to inspect the latest run.
+        source:
+          oneOf:
+            - $ref: "#/components/schemas/LensEventSource"
+            - type: "null"
+          description: Filter by event source (host or guest).
+        kind:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 64
+          description: Filter by dotted event kind or prefix (e.g. gpu.vram, gpu, crash.dump).
+        pid:
+          type: [integer, "null"]
+          minimum: 0
+          description: Filter by guest process ID.
+        proc:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 128
+          description: Case-insensitive substring filter on process name.
+        gpu_context:
+          type: [integer, "null"]
+          minimum: 0
+          description: Filter gpu.present events by GPU context id.
+        since_ns:
+          type: [integer, "null"]
+          minimum: 0
+          description: Inclusive start timestamp in host nanoseconds.
+        until_ns:
+          type: [integer, "null"]
+          minimum: 0
+          description: Inclusive end timestamp in host nanoseconds.
+        around:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 64
+          pattern: "^(?:[hg][0-9]+-[0-9]+|e[0-9]+)$"
+          description: Center the timeline window around a specific event id (e.g. h4101-18).
+        window:
+          type: [string, "null"]
+          minLength: 2
+          maxLength: 16
+          description: Time window duration around `around` (requires `around`; e.g. 500ms, 5s, 2m).
+        last:
+          type: [string, "null"]
+          minLength: 2
+          maxLength: 16
+          description: Trailing window duration ending at the last event (cannot combine with around, since_ns, or until_ns).
+        limit:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 500
+          default: 100
+          description: Maximum number of events to return (1..=500, default 100).
+        offset:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 100000
+          default: 0
+          description: Number of matching events to skip (0..=100000, default 0).
+    LensReportRequest:
+      type: object
+      additionalProperties: false
+      required: [event_id]
+      description: >-
+        Single-event report request scoped to the authorized target. Never accepts host paths, events
+        file paths, store overrides, artifacts_dir, pdb_path, command, or lenient flags.
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^(?:[hg][0-9]+-[0-9]+|e[0-9]+)$"
+          description: Event id within the run (e.g. h5201-2, g4101-1, e42).
+        run_id:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 128
+          description: Specific Lens run id belonging to this target. Omit to inspect the latest run.
+        window:
+          type: [string, "null"]
+          minLength: 2
+          maxLength: 16
+          description: Context time window around the event (e.g. 500ms, 5s).
+        context_limit:
+          type: [integer, "null"]
+          minimum: 0
+          maximum: 50
+          default: 10
+          description: Maximum context events before and after the event (0..=50, default 10).
+    LensNextStep:
+      type: object
+      required: [tool, arguments, reason]
+      description: Safe MCP follow-up suggestion rewritten from Lens CLI next hints (never host paths or shell commands).
+      properties:
+        tool: { type: string }
+        arguments: { type: object }
+        reason: { type: string }
+    LensTimelineSummary:
+      type: object
+      required: [total_events_in_file, matched_events, returned_events, truncated]
+      properties:
+        total_events_in_file: { type: integer, minimum: 0 }
+        matched_events: { type: integer, minimum: 0 }
+        returned_events: { type: integer, minimum: 0 }
+        truncated: { type: boolean }
+        time_range_ns:
+          type: [array, "null"]
+          minItems: 2
+          maxItems: 2
+          items: { type: integer, minimum: 0 }
+        counts_by_kind:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
+        counts_by_source:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
+        redactions_applied: { type: integer, minimum: 0, default: 0 }
+    LensTimelineResponse:
+      type: object
+      required: [schema_version, target_id, vm, run_id, summary, events, truncated]
+      description: >-
+        Bounded V1 Lens timeline response (capped at 128 KiB). Never includes host paths, raw dumps,
+        or possible_causes.
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        target_id: { type: string }
+        vm: { type: string }
+        run_id: { type: string }
+        summary: { $ref: "#/components/schemas/LensTimelineSummary" }
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/LensEvent" }
+        truncated: { type: boolean }
+        warnings:
+          type: array
+          maxItems: 16
+          items: { type: string }
+        next:
+          type: array
+          maxItems: 8
+          items: { $ref: "#/components/schemas/LensNextStep" }
+    LensArtifactRef:
+      type: object
+      additionalProperties: false
+      required: [ref, policy]
+      description: Host-local artifact metadata without host filesystem paths or raw dump payloads.
+      properties:
+        ref: { type: string }
+        kind: { type: [string, "null"] }
+        exists: { type: boolean, default: false }
+        size_bytes: { type: [integer, "null"], minimum: 0 }
+        policy: { type: string }
+    LensReportTiming:
+      type: object
+      properties:
+        run_start_ns: { type: [integer, "null"], minimum: 0 }
+        rel_ms: { type: [number, "null"] }
+        clock_delta_ns: { type: [integer, "null"] }
+    LensReportContext:
+      type: object
+      properties:
+        window_ns: { type: [integer, "null"], minimum: 0 }
+        before:
+          type: array
+          items: { $ref: "#/components/schemas/LensEvent" }
+          default: []
+        after:
+          type: array
+          items: { $ref: "#/components/schemas/LensEvent" }
+          default: []
+        truncated_before: { type: boolean, default: false }
+        truncated_after: { type: boolean, default: false }
+    LensReportResponse:
+      type: object
+      required: [schema_version, target_id, vm, run_id, event, truncated]
+      description: >-
+        Bounded V1 Lens event report (capped at 128 KiB). Never includes host paths, raw dumps,
+        or possible_causes.
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        target_id: { type: string }
+        vm: { type: string }
+        run_id: { type: string }
+        event: { $ref: "#/components/schemas/LensEvent" }
+        timing:
+          oneOf:
+            - $ref: "#/components/schemas/LensReportTiming"
+            - type: "null"
+        facts:
+          type: [object, "null"]
+          description: Sanitized V1 event facts. Never includes host paths, raw dumps, or possible_causes.
+        artifacts:
+          type: array
+          items: { $ref: "#/components/schemas/LensArtifactRef" }
+          default: []
+        symbols:
+          type: [object, "null"]
+          description: Sanitized symbol resolution details (at most 64 frames). Never includes host PDB paths, raw dumps, or possible_causes.
+        frame_diagnostics:
+          type: [object, "null"]
+          description: Sanitized frame-pacing diagnostics. Never includes host paths or possible_causes.
+        context: { $ref: "#/components/schemas/LensReportContext" }
+        redactions_applied: { type: integer, minimum: 0, default: 0 }
+        truncated: { type: boolean }
+        warnings:
+          type: array
+          maxItems: 16
+          items: { type: string }
+        next:
+          type: array
+          maxItems: 8
+          items: { $ref: "#/components/schemas/LensNextStep" }
     ApiErrorBody:
       type: object
       required: [code, message]
