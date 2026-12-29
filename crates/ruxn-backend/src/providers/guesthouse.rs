@@ -2,34 +2,36 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::Duration;
 
 use ruxn_api::{
-    CreateSnapshotRequest, CreateTargetRequest, GpuShareResponse, PowerAction, PowerResponse,
-    SnapshotInfo, Target, TargetState, validate_identifier,
+    CreateSnapshotRequest, GpuShareResponse, PowerAction, PowerResponse, SnapshotInfo, Target,
+    TargetState, validate_identifier,
 };
+use serde::Deserialize;
 use tokio::process::Command;
 
+use crate::leases::default_folder;
 use crate::providers::guesthouse_agent::{
     DEFAULT_CANCEL_GRACE, DEFAULT_OUTER_GRACE, DEFAULT_UPLOAD_CANCEL_GRACE,
 };
 use crate::providers::guesthouse_parse::{
     GuesthouseMachineMeta, GuesthouseTargetEntry, kind_os, parse_list_json_output,
-    parse_list_output, parse_share_output, parse_snapshots_output, read_machine_meta,
+    parse_list_output, parse_share_output, parse_snapshots_json_output, parse_snapshots_output,
+    read_machine_meta,
 };
 use crate::transport::{
     DisplayEndpoint, discover_bundled_binary, is_executable_file, which_in_path,
 };
 use crate::{BackendError, BackendResult};
 
-/// Where the model can send the person for the reason of a failure it isn't given itself.
-pub(crate) const IN_THE_LOG: &str =
-    "The reason is in ruxn-mcp's log on the computer Guesthouse runs on";
-
 #[derive(Debug, Clone)]
 pub struct GuesthouseProvider {
     pub vm_bin: Option<PathBuf>,
     pub machines_dir: Option<PathBuf>,
+    /// Where it is noted when copies are to be removed. Without it there are none with a deadline.
+    pub copies_dir: Option<PathBuf>,
     pub agent_outer_grace: Duration,
     pub agent_cancel_grace: Duration,
     pub agent_upload_cancel_grace: Duration,
@@ -40,6 +42,7 @@ impl GuesthouseProvider {
         Self {
             vm_bin: discover_guesthouse_vm(),
             machines_dir: default_machines_dir(),
+            copies_dir: default_folder(),
             agent_outer_grace: DEFAULT_OUTER_GRACE,
             agent_cancel_grace: DEFAULT_CANCEL_GRACE,
             agent_upload_cancel_grace: DEFAULT_UPLOAD_CANCEL_GRACE,
@@ -50,10 +53,16 @@ impl GuesthouseProvider {
         Self {
             vm_bin,
             machines_dir,
+            copies_dir: None,
             agent_outer_grace: DEFAULT_OUTER_GRACE,
             agent_cancel_grace: DEFAULT_CANCEL_GRACE,
             agent_upload_cancel_grace: DEFAULT_UPLOAD_CANCEL_GRACE,
         }
+    }
+
+    pub fn with_copies_dir(mut self, folder: PathBuf) -> Self {
+        self.copies_dir = Some(folder);
+        self
     }
 
     pub fn with_agent_timeouts(mut self, outer_grace: Duration, cancel_grace: Duration) -> Self {
@@ -93,7 +102,7 @@ impl GuesthouseProvider {
     pub async fn list_all_targets(&self) -> BackendResult<Vec<GuesthouseTargetEntry>> {
         let meta_map = self.discover_metadata();
         if let Some(bin) = &self.vm_bin {
-            if let Ok(json_out) = run_cli(bin, &["list", "--json"]).await
+            if let Ok(json_out) = ask_cli(bin, &["list", "--json"]).await
                 && let Some(entries) = parse_list_json_output(&json_out, &meta_map)
             {
                 return Ok(entries);
@@ -179,48 +188,6 @@ impl GuesthouseProvider {
             .collect())
     }
 
-    pub async fn create_throwaway(&self, req: &CreateTargetRequest) -> BackendResult<Target> {
-        let bin = self.require_cli()?;
-        validate_identifier("from", &req.from)?;
-        let copy_name = match &req.name {
-            Some(n) => {
-                validate_identifier("name", n)?;
-                n.clone()
-            }
-            None => format!("{}-{}", req.from, &uuid::Uuid::new_v4().to_string()[..8]),
-        };
-        let mut args = vec!["duplicate", &req.from, "--name", &copy_name];
-        if req.throwaway {
-            args.push("--throwaway");
-        }
-        if req.delete_on_stop {
-            args.push("--delete-when-stopped");
-        }
-        run_cli(bin, &args).await?;
-
-        if let Some(cores) = req.cores {
-            let v = cores.to_string();
-            let _ = run_cli(bin, &["set", &copy_name, "cores", &v]).await;
-        }
-        if let Some(ram) = req.ram_gib {
-            let v = ram.to_string();
-            let _ = run_cli(bin, &["set", &copy_name, "ram", &v]).await;
-        }
-        if let Some(vram) = req.vram_gib {
-            let v = vram.to_string();
-            let _ = run_cli(bin, &["set", &copy_name, "vram", &v]).await;
-        }
-
-        let listed = self.list_targets().await?;
-        listed
-            .into_iter()
-            .map(|(t, _)| t)
-            .find(|t| t.id == copy_name || t.name == copy_name)
-            .ok_or_else(|| {
-                BackendError::Provider(format!("created VM '{copy_name}' not found in list"))
-            })
-    }
-
     pub async fn power(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
         let bin = self.require_cli()?;
         validate_identifier("target", id)?;
@@ -268,6 +235,11 @@ impl GuesthouseProvider {
     pub async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
         let bin = self.require_cli()?;
         validate_identifier("target", id)?;
+        if let Ok(json_out) = ask_cli(bin, &["snapshots", id, "--json"]).await
+            && let Some(snaps) = parse_snapshots_json_output(&json_out)
+        {
+            return Ok(snaps);
+        }
         let out = run_cli(bin, &["snapshots", id]).await?;
         Ok(parse_snapshots_output(&out))
     }
@@ -307,10 +279,10 @@ impl GuesthouseProvider {
     pub async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
         let bin = self.require_cli()?;
         let out = run_cli(bin, &["share"]).await?;
-        Ok(parse_share_output(&out))
+        Ok(parse_share_output(&out, &self.list_all_targets().await?))
     }
 
-    fn require_cli(&self) -> BackendResult<&Path> {
+    pub(crate) fn require_cli(&self) -> BackendResult<&Path> {
         self.vm_bin.as_deref().ok_or_else(|| {
             BackendError::NotSupported(
                 "guesthouse-vm CLI is not present on this host (lifecycle operations require Linux guesthouse-vm)".into(),
@@ -319,27 +291,128 @@ impl GuesthouseProvider {
     }
 }
 
-async fn run_cli(bin: &Path, args: &[&str]) -> BackendResult<String> {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| BackendError::Provider(format!("run {}: {e}", bin.display())))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(BackendError::Provider(format!(
-            "{} {} failed: {detail}",
-            bin.display(),
-            args.first().copied().unwrap_or("")
-        )));
+/// A call of `guesthouse-vm` that failed. What the program wrote is for the person at this computer:
+/// it can name machines the model may not know of, and the files they are kept in.
+pub(crate) struct CliFailure {
+    /// What it ended with, if it ran.
+    code: Option<i32>,
+    said: String,
+    /// Its JSON answer, if it gave one.
+    json: Option<FailedJson>,
+}
+
+#[derive(Deserialize)]
+struct FailedJson {
+    error: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    machines: Option<PathBuf>,
+}
+
+impl CliFailure {
+    /// Whether it ended over words or options it doesn't know, before it did anything.
+    pub fn is_usage(&self) -> bool {
+        self.code == Some(USAGE_EXIT)
     }
-    Ok(stdout)
+
+    /// If it refused as the machine doesn't have the lease the command was for, or is gone: the
+    /// folder of the machines it looked for it in.
+    pub fn lease_ended_in(&self) -> Option<&Path> {
+        let json = self
+            .json
+            .as_ref()
+            .filter(|json| self.code == Some(LEASE_ENDED_EXIT) && json.error == "lease_ended")?;
+        json.machines.as_deref()
+    }
+
+    /// Whether it made no copy that goes by itself, as a disk of it would be outside of its folder.
+    pub fn is_disk_elsewhere(&self) -> bool {
+        let reason = self.json.as_ref().and_then(|json| json.reason.as_deref());
+        reason == Some("disk_elsewhere")
+    }
+
+    /// Whether it said itself that it failed, rather than being ended.
+    pub fn ended_by_itself(&self) -> bool {
+        self.code.is_some()
+    }
+
+    /// Puts what the program wrote in this program's log, where the person finds it.
+    pub fn log(&self, verb: &str) {
+        tracing::warn!("guesthouse-vm {verb} failed: {:?}", self.said);
+    }
+
+    fn into_error(self, verb: &str) -> BackendError {
+        self.log(verb);
+        let hint = match verb {
+            "start" => {
+                "The computer may be short of free RAM or video memory, or something the machine needs is in use. "
+            }
+            "take-snapshot" => {
+                "The machine has to be shut down, and no snapshot may have that name yet. "
+            }
+            "go-back" => {
+                "The machine has to be shut down, and it needs a snapshot of that name or tag. "
+            }
+            _ => "",
+        };
+        BackendError::Provider(format!("guesthouse-vm {verb} failed. {hint}{IN_THE_LOG}"))
+    }
+}
+
+const USAGE_EXIT: i32 = 2;
+const LEASE_ENDED_EXIT: i32 = 3;
+
+/// Where the model can send the person for the reason of a failure it isn't given itself.
+pub(crate) const IN_THE_LOG: &str =
+    "The reason is in ruxn-mcp's log on the computer Guesthouse runs on";
+
+pub(crate) async fn ask_cli(bin: &Path, args: &[&str]) -> Result<String, CliFailure> {
+    answer_of(bin, Command::new(bin).args(args).output().await)
+}
+
+/// The same, ended if it takes longer than `limit`.
+pub(crate) async fn ask_cli_within(
+    limit: Duration,
+    bin: &Path,
+    args: &[&str],
+) -> Result<String, CliFailure> {
+    let mut command = Command::new(bin);
+    let asked = command.args(args).kill_on_drop(true).output();
+    let output = tokio::time::timeout(limit, asked)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    answer_of(bin, output)
+}
+
+fn answer_of(bin: &Path, output: std::io::Result<Output>) -> Result<String, CliFailure> {
+    let output = output.map_err(|e| CliFailure {
+        code: None,
+        said: format!("run {}: {e}", bin.display()),
+        json: None,
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let said = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    Err(CliFailure {
+        code: output.status.code(),
+        said: said.to_owned(),
+        json: serde_json::from_str(stdout.trim()).ok(),
+    })
+}
+
+async fn run_cli(bin: &Path, args: &[&str]) -> BackendResult<String> {
+    let verb = args.first().copied().unwrap_or("");
+    ask_cli(bin, args)
+        .await
+        .map_err(|failure| failure.into_error(verb))
 }
 
 pub fn discover_guesthouse_vm() -> Option<PathBuf> {

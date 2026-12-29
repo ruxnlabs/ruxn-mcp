@@ -1,9 +1,11 @@
 //! `ruxn-mcp` CLI entrypoint supporting stdio and Streamable HTTP transports.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use ruxn_backend::{BackendMode, build_backend};
+use ruxn_mcp::http_access::{HttpKey, KEY_ENV};
 use ruxn_mcp::mcp::{McpServer, run_http, run_stdio};
 use serde_json::json;
 
@@ -41,6 +43,10 @@ struct Cli {
     transport: Transport,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
+    /// File with the key the HTTP transport asks for, readable by its owner alone (mode 0600). The
+    /// key can be in RUXN_MCP_HTTP_KEY instead.
+    #[arg(long, value_name = "FILE")]
+    http_key_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     backend: BackendChoice,
     #[arg(long, help = "Print detected providers/capabilities and exit")]
@@ -89,6 +95,9 @@ async fn main() -> anyhow::Result<()> {
     let server = McpServer::new(backend);
     match cli.transport {
         Transport::Stdio => run_stdio(server).await,
-        Transport::Http => run_http(server, cli.listen).await,
+        Transport::Http => {
+            let key = HttpKey::find(std::env::var(KEY_ENV).ok(), cli.http_key_file.as_deref())?;
+            run_http(server, cli.listen, key).await
+        }
     }
 }

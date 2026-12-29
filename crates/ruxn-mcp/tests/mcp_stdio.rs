@@ -9,7 +9,8 @@ use ruxn_api::{
     StreamMode, StreamTokenRequest, StreamTokenResponse, Target, TargetKind, TargetState,
 };
 use ruxn_backend::{Backend, BackendError, BackendResult, Pairing, ProviderStatus};
-use ruxn_mcp::mcp::McpServer;
+use ruxn_mcp::http_access::HttpKey;
+use ruxn_mcp::mcp::{McpServer, serve_http};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -374,6 +375,67 @@ async fn http(port: u16, host: &str, request: &str) -> String {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await.unwrap();
     answer
+}
+
+#[tokio::test]
+async fn http_calls_need_the_key_and_a_loopback_name() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = McpServer::new(Arc::new(StubBackend::default()));
+    let serving = tokio::spawn(serve_http(server, listener, HttpKey::new(key).unwrap()));
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_targets"}}"#;
+    let ask = |extra: String| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: HOST\r\nConnection: close\r\n{extra}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let here = format!("127.0.0.1:{port}");
+    let with_key = format!("Authorization: Bearer {key}\r\n");
+    let status = |answer: String| answer.split(' ').nth(1).unwrap().to_owned();
+
+    let answer = http(port, &here, &ask(with_key.clone())).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("mini"), "{answer}");
+
+    let refused = http(port, &here, &ask(String::new())).await;
+    assert!(refused.to_lowercase().contains("www-authenticate: bearer"));
+    assert!(!refused.contains("mini"), "{refused}");
+    assert_eq!(status(refused), "401");
+    let wrong = "Authorization: Bearer 0123456789abcdef0123456789abcdee\r\n";
+    assert_eq!(status(http(port, &here, &ask(wrong.into())).await), "401");
+
+    let named = http(port, "evil.example", &ask(with_key.clone())).await;
+    assert_eq!(status(named), "403");
+    let page = ask(format!("{with_key}Origin: https://evil.example\r\n"));
+    assert_eq!(status(http(port, &here, &page).await), "403");
+    serving.abort();
+}
+
+#[test]
+fn http_does_not_start_without_a_key() {
+    for listen in ["127.0.0.1:0", "0.0.0.0:0"] {
+        let started = std::process::Command::new(env!("CARGO_BIN_EXE_ruxn-mcp"))
+            .args([
+                "--backend",
+                "local",
+                "--transport",
+                "http",
+                "--listen",
+                listen,
+            ])
+            .env_remove("RUXN_MCP_HTTP_KEY")
+            .output()
+            .unwrap();
+        assert!(!started.status.success());
+        let said = String::from_utf8_lossy(&started.stderr);
+        assert!(said.contains("needs a key"), "{said}");
+    }
 }
 
 async fn call(server: &McpServer, arguments: Value) -> Value {

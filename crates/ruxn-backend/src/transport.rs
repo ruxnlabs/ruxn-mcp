@@ -21,8 +21,11 @@ use crate::{BackendError, BackendResult};
 
 const DEFAULT_IDLE_EVICT: Duration = Duration::from_secs(300);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// What Guesthouse's screen helper says once the run of the machine that it was started for is over.
+/// It has done nothing of the request then.
+const RUN_IS_OVER: &str = "vm_not_running";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayEndpoint {
     /// How this PC reaches it.
     pub addr: String,
@@ -38,10 +41,53 @@ pub struct DisplayEndpoint {
     pub relay_tls_fp: Option<String>,
 }
 
+impl DisplayEndpoint {
+    /// Whether `other` leads to the same host: by the certificate it has, or by the address this PC
+    /// or another device reaches it at.
+    pub(crate) fn is_reached_by(&self, other: &Self) -> bool {
+        let plain = |fp: &Option<String>| {
+            let fp = fp.as_deref().unwrap_or("").replace(':', "");
+            (!fp.is_empty()).then(|| fp.to_ascii_lowercase())
+        };
+        let same_certificate =
+            plain(&self.fingerprint).is_some_and(|fp| Some(fp) == plain(&other.fingerprint));
+        let same_port_here =
+            loopback_port(&self.addr).is_some_and(|port| Some(port) == loopback_port(&other.addr));
+        same_certificate || same_port_here || self.lan_addr.as_ref() == Some(&other.addr)
+    }
+}
+
+/// The port of an address on this PC's loopback.
+fn loopback_port(addr: &str) -> Option<&str> {
+    let (host, port) = addr.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let here = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    here.then_some(port)
+}
+
 #[async_trait]
 pub trait DisplayTransport: Send + Sync {
     async fn screenshot(&self, params: ScreenshotParams) -> BackendResult<ScreenshotData>;
     async fn input(&self, req: InputRequest) -> BackendResult<InputResponse>;
+    /// The run of the machine that this leads to, in a word that no other run has. `None` where that
+    /// isn't known.
+    async fn run(&self) -> BackendResult<Option<String>> {
+        Ok(None)
+    }
+    /// Input for that run alone. If this leads to another one by now, nothing is sent.
+    async fn input_for(
+        &self,
+        run: Option<&str>,
+        req: InputRequest,
+    ) -> BackendResult<InputResponse> {
+        if self.run().await?.as_deref() != run {
+            return Err(another_run());
+        }
+        self.input(req).await
+    }
     async fn resize(&self, req: ResizeRequest) -> BackendResult<ResizeResponse>;
     async fn clipboard(&self, req: ClipboardRequest) -> BackendResult<()>;
     async fn status(&self) -> BackendResult<Value>;
@@ -258,9 +304,16 @@ async fn send_rpc(child: &mut ChildProcess, op: &str, payload: &mut Value) -> Ba
     Ok(val)
 }
 
+pub(crate) fn another_run() -> BackendError {
+    BackendError::Conflict(
+        "The machine was turned off or started again since. Nothing was sent.".into(),
+    )
+}
+
 pub(crate) fn map_rpc_error(code: &str, msg: &str) -> BackendError {
     match code {
-        "pairing_required" => BackendError::Conflict(msg.to_owned()),
+        "pairing_required" | RUN_IS_OVER => BackendError::Conflict(msg.to_owned()),
+        "permission_denied" => BackendError::Forbidden(msg.to_owned()),
         "timeout" => BackendError::Timeout(msg.to_owned()),
         "invalid_argument" => BackendError::InvalidInput(msg.to_owned()),
         "unsupported" | "not_supported" => BackendError::NotSupported(msg.to_owned()),
@@ -402,6 +455,8 @@ impl TransportPool {
         self.ctl_bin.as_deref()
     }
 
+    /// The connection to `endpoint` kept for `target_id`. One that leads elsewhere, as the id or its
+    /// address is another machine's by now, is closed and replaced.
     pub async fn get_or_create(
         &self,
         target_id: &str,
@@ -412,12 +467,25 @@ impl TransportPool {
                 "remoteman-ctl binary not found (set REMOTEMAN_CTL_BIN or install on PATH)".into(),
             )
         })?;
-        let mut guard = self.entries.lock().await;
-        if let Some(existing) = guard.get(target_id) {
-            return Ok(existing.clone());
+        // Another device's way there is not this connection's, and may change without it.
+        let endpoint = DisplayEndpoint {
+            lan_addr: None,
+            ..endpoint
+        };
+        let (transport, old) = {
+            let mut guard = self.entries.lock().await;
+            if let Some(existing) = guard.get(target_id)
+                && existing.endpoint == endpoint
+            {
+                return Ok(existing.clone());
+            }
+            let transport = Arc::new(RemotemanCtlTransport::new(ctl.clone(), endpoint));
+            let old = guard.insert(target_id.to_owned(), transport.clone());
+            (transport, old)
+        };
+        if let Some(old) = old {
+            old.close().await;
         }
-        let transport = Arc::new(RemotemanCtlTransport::new(ctl.clone(), endpoint));
-        guard.insert(target_id.to_owned(), transport.clone());
         Ok(transport)
     }
 

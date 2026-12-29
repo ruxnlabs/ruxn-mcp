@@ -38,8 +38,41 @@ Run over stdio (default) or Streamable HTTP:
 
 ```sh
 ruxn-mcp --transport stdio
-ruxn-mcp --transport http --listen 127.0.0.1:8787
+ruxn-mcp --transport http --listen 127.0.0.1:8787 --http-key-file ~/.config/ruxn-mcp/http-key
 ```
+
+### The key of the HTTP transport
+
+Over HTTP every call to `/mcp` must carry a key, as any user and program of a computer reaches its loopback ports. `ruxn-mcp` does not start `--transport http` without one, on any address. Make it once:
+
+```sh
+mkdir -p ~/.config/ruxn-mcp
+(umask 077; openssl rand -hex 32 > ~/.config/ruxn-mcp/http-key)
+```
+
+Pass the file with `--http-key-file`; it must be readable by its owner alone (mode `0600`). Or set the key itself in `RUXN_MCP_HTTP_KEY`, which is the only way on Windows. There is no option that takes the key, as others can read a command line. A key has 16 characters at least. The client sends it as `Authorization: Bearer KEY`, for example in Claude Code's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "ruxn": {
+      "type": "http",
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": { "Authorization": "Bearer ${RUXN_MCP_HTTP_KEY}" }
+    }
+  }
+}
+```
+
+or in Codex's `config.toml`:
+
+```toml
+[mcp_servers.ruxn]
+url = "http://127.0.0.1:8787/mcp"
+bearer_token_env_var = "RUXN_MCP_HTTP_KEY"
+```
+
+A call without the right key gets `401`. On a loopback address, a request whose `Host` or `Origin` is not `localhost` or a loopback address gets `403`, so that no web page gets there by a name of its own. On any other address an `Origin` must be the address the request went to. There the key and everything else cross the network unencrypted: put a proxy with TLS in front, or keep to loopback and forward the port with `ssh -L`. `/healthz` answers `ok` without a key. The stdio transport needs none.
 
 ## Pairing a remoteman host (one-time)
 
@@ -66,15 +99,29 @@ You can also list standalone hosts in `~/.config/ruxn-mcp/hosts.json` (with opti
 }
 ```
 
+A Guesthouse machine with "Allow MCP control" off stays off limits when its remote view is paired or listed here: it is known by its fingerprint and address.
+
 ## Passwords and other fields the model must not type
 
-`act` types what the model writes, so a password typed that way has been through the model. `secure_input` is for those fields: with the field focused in the target (a sign-in box, a `sudo` prompt, a UAC prompt that asks for a password), the tool returns a one-time `http://127.0.0.1:PORT/i/...` link. The person opens it on the computer `ruxn-mcp` runs on, sees the target's screen, and types there; the target gets the keystrokes, and the model is told only `entered`, `cancelled` or `expired`. The page answers this computer alone, and the link is spent once used.
+`act` types what the model writes, so a password typed that way has been through the model. `secure_input` is for those fields: with the field focused in the target (a sign-in box, a `sudo` prompt, a UAC prompt that asks for a password), the tool returns a one-time `http://127.0.0.1:PORT/i/...` link. The person opens it on the computer `ruxn-mcp` runs on, sees the target's screen, and types there; the target gets the keystrokes, and the model is told only `entered`, `cancelled`, `expired` or `target_changed`. The last says that the target was turned off or started again meanwhile, or that its name is another machine's now: the text is for the screen that was there, and is typed nowhere else. The page answers this computer alone, and the link is spent once used.
 
 ## Handing a target to a person
 
 `human_takeover` returns a `remoteman://` link to the address a device on the network reaches, with the host's fingerprint, and a `next` line saying what the person must do. A device the host has not paired with is refused until a person opens pairing and accepts it on the host.
 
 `pair_device` does that without the Guesthouse window, on a Linux host whose Guesthouse has `guesthouse-vm mcp-pair`. It opens pairing for a machine whose remote view a person has switched on, and returns the link for the device and a one-time `http://127.0.0.1:PORT/p/...` page. The person opens the link on their device and the page on the computer the machine runs on; the page shows the name the device gives and six digits, which the device shows too, and the person accepts or declines. The model is told only how it ended (`device_waiting`, `paired`, `declined`, `timed_out`, `closed`), never the device's name or the digits. The page answers this computer alone. That keeps the answer out of the conversation; it is no barrier to a program that already runs on that computer.
+
+## Throwaway copies
+
+`create_throwaway` copies a machine that has "Allow MCP control" on, and only that. It needs a `guesthouse-vm` with `duplicate --lease` and `set --lease`. An older one is refused before anything is copied, as with it a copy that you keep could not be told from one that may go. A `name` that is already a machine's name or id is refused, so leave it out unless you need one, and use the `id` that comes back.
+
+The copy is deleted once it has run and stopped. With `ttl_seconds` it is also turned off and removed when they are over. Guesthouse gives each copy a lease and ends it once you make the copy yours: turn Throwaway off, rename it or change any other setting, copy it, export it or take a snapshot of it. From then on neither happens. `ruxn-mcp` sets, turns off and removes a copy only by its lease, so one you keep stays, even if you decide it at the last moment. Starting and using a copy does not make it yours.
+
+The deadlines are noted in `~/.local/state/ruxn-mcp/copies` (`$XDG_STATE_HOME/ruxn-mcp/copies`), one file for each copy, readable by you alone. If `ruxn-mcp` ends before the time is up, the next one that runs removes the copy, whichever client starts it. With several running, one of them does. A removal that fails is tried again after a minute, then less and less often, up to once an hour. While the drive with the machines is not there, a deadline waits for it. If `ruxn-mcp` is ended while a copy is being made, that copy goes up to an hour later than asked for.
+
+If `guesthouse-vm` refuses `cores`, `ram_gib` or `vram_gib`, the call fails and says which copy was made all the same and what it lacks.
+
+When `guesthouse-vm` refuses something, the model is told only that it did. The reason, which can name other machines, is in `ruxn-mcp`'s log on stderr.
 
 ## Running commands and copying files (`exec` and `cp`)
 

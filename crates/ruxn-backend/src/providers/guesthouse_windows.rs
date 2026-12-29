@@ -548,6 +548,7 @@ fn pipe_machine_to_entry(m: PipeMachine) -> GuesthouseTargetEntry {
     };
     let state = match m.state.to_ascii_lowercase().as_str() {
         "running" => TargetState::Running,
+        "paused" => TargetState::Paused,
         "off" => TargetState::Off,
         "starting" | "preparing" | "waiting" => TargetState::Starting,
         "stopping" => TargetState::Stopping,

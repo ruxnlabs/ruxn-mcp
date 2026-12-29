@@ -1,5 +1,8 @@
 //! Local Guesthouse screen & input transport (`guesthouse-vm mcp-screen` subprocess and
 //! Windows `\\.\pipe\guesthouse-mcp-*` named pipe).
+//!
+//! The helper is kept for the next request, and is for the machine as it ran when it was started.
+//! Once that run is over it does nothing more and says so, and the next request gets a new one.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::providers::guesthouse_windows::WindowsGuesthouseProvider;
-use crate::transport::{DisplayTransport, map_rpc_error, read_screenshot_response};
+use crate::transport::{DisplayTransport, another_run, map_rpc_error, read_screenshot_response};
 use crate::{BackendError, BackendResult};
 
 const LOCAL_IDLE_EVICT: Duration = Duration::from_secs(300);
@@ -44,6 +47,8 @@ struct RpcChannel {
     writer: Box<dyn AsyncWrite + Unpin + Send>,
     next_id: AtomicU64,
     last_used: Instant,
+    /// The run it is for, in the helper's own word for it. A Guesthouse from before that says none.
+    run: Option<String>,
 }
 
 impl Drop for RpcChannel {
@@ -66,6 +71,8 @@ pub struct LocalScreenTransport {
 
 /// How an error begins when the request never left for the helper.
 const NOT_SENT: &str = "write to local-screen";
+const LOOK_FIRST: &str =
+    "Take a screenshot before the next input, as the screen is another one now.";
 
 impl LocalScreenTransport {
     pub fn new(endpoint: LocalScreenEndpoint) -> Self {
@@ -88,24 +95,37 @@ impl LocalScreenTransport {
                 writer: Box::new(writer),
                 next_id: AtomicU64::new(1),
                 last_used: Instant::now(),
+                run: None,
             })),
         }
     }
 
     /// One call to the helper. A helper that has gone (its machine restarted, or it was replaced)
     /// is started again and asked once more, unless input may already have reached the machine:
-    /// keys typed twice are worse than an error.
+    /// keys typed twice are worse than an error. Input that surely reached nothing is not sent to
+    /// the machine's next run either, as it was meant for a screen that is gone.
     async fn call(&self, op: &str, payload: Value) -> BackendResult<Value> {
-        match self.call_once(op, payload.clone()).await {
-            Err(BackendError::Transport(why)) if op != "input" || why.starts_with(NOT_SENT) => {
-                tracing::debug!("local-screen '{op}' again after: {why}");
-                self.call_once(op, payload).await
-            }
-            other => other,
-        }
+        let run = {
+            let guard = self.channel.lock().await;
+            guard.as_ref().and_then(|chan| chan.run.clone())
+        };
+        let (why, only) = match self.call_once(op, payload.clone(), None).await {
+            Err(BackendError::Transport(why)) if op != "input" => (why, None),
+            Err(BackendError::Transport(why)) if why.starts_with(NOT_SENT) => (why, run),
+            Err(BackendError::Conflict(why)) if op != "input" => (why, None),
+            other => return look_first(other),
+        };
+        tracing::debug!("local-screen '{op}' again after: {why}");
+        look_first(self.call_once(op, payload, only.as_deref()).await)
     }
 
-    async fn call_once(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
+    /// With `only`, for the helper of that run and of no other.
+    async fn call_once(
+        &self,
+        op: &str,
+        mut payload: Value,
+        only: Option<&str>,
+    ) -> BackendResult<Value> {
         let mut guard = self.channel.lock().await;
         if guard.is_none() {
             let connected = open_endpoint(&self.endpoint).await?;
@@ -114,6 +134,10 @@ impl LocalScreenTransport {
         let mut chan = guard
             .take()
             .ok_or_else(|| BackendError::Transport(format!("{NOT_SENT}: not connected")))?;
+        if only.is_some() && chan.run.as_deref() != only {
+            *guard = Some(chan);
+            return Err(another_run());
+        }
         match send_local_rpc(&mut chan, op, &mut payload).await {
             Ok(v) => {
                 chan.last_used = Instant::now();
@@ -170,8 +194,10 @@ async fn open_endpoint(endpoint: &LocalScreenEndpoint) -> BackendResult<RpcChann
                 writer: Box::new(stdin),
                 next_id: AtomicU64::new(1),
                 last_used: Instant::now(),
+                run: None,
             };
-            send_local_rpc(&mut chan, "connect", &mut json!({})).await?;
+            let said = send_local_rpc(&mut chan, "connect", &mut json!({})).await?;
+            chan.run = said.get("run").and_then(Value::as_str).map(str::to_owned);
             Ok(chan)
         }
         LocalScreenEndpoint::WindowsPipe {
@@ -222,8 +248,10 @@ async fn open_named_pipe(pipe_name: &str) -> BackendResult<RpcChannel> {
             writer: Box::new(w),
             next_id: AtomicU64::new(1),
             last_used: Instant::now(),
+            run: None,
         };
-        send_local_rpc(&mut chan, "connect", &mut json!({})).await?;
+        let said = send_local_rpc(&mut chan, "connect", &mut json!({})).await?;
+        chan.run = said.get("run").and_then(Value::as_str).map(str::to_owned);
         Ok(chan)
     }
 }
@@ -274,6 +302,24 @@ async fn send_local_rpc(
     Ok(val)
 }
 
+fn input_payload(req: &InputRequest) -> BackendResult<Value> {
+    serde_json::to_value(req)
+        .map_err(|e| BackendError::InvalidInput(format!("serialize input: {e}")))
+}
+
+fn dispatched(said: &Value) -> InputResponse {
+    let dispatched = said.get("dispatched").and_then(Value::as_u64).unwrap_or(0) as usize;
+    InputResponse { dispatched }
+}
+
+/// Tells whoever sent input to a run that is over to see what is there now before the next.
+fn look_first(said: BackendResult<Value>) -> BackendResult<Value> {
+    said.map_err(|error| match error {
+        BackendError::Conflict(why) => BackendError::Conflict(format!("{why} {LOOK_FIRST}")),
+        other => other,
+    })
+}
+
 #[async_trait]
 impl DisplayTransport for LocalScreenTransport {
     async fn screenshot(&self, params: ScreenshotParams) -> BackendResult<ScreenshotData> {
@@ -291,11 +337,25 @@ impl DisplayTransport for LocalScreenTransport {
     }
 
     async fn input(&self, req: InputRequest) -> BackendResult<InputResponse> {
-        let payload = serde_json::to_value(&req)
-            .map_err(|e| BackendError::InvalidInput(format!("serialize input: {e}")))?;
-        let val = self.call("input", payload).await?;
-        let dispatched = val.get("dispatched").and_then(Value::as_u64).unwrap_or(0) as usize;
-        Ok(InputResponse { dispatched })
+        let val = self.call("input", input_payload(&req)?).await?;
+        Ok(dispatched(&val))
+    }
+
+    async fn run(&self) -> BackendResult<Option<String>> {
+        self.ensure_connected().await?;
+        // One that is kept can be of a run that is over by now, which only it can tell.
+        self.call("status", json!({})).await?;
+        let guard = self.channel.lock().await;
+        Ok(guard.as_ref().and_then(|chan| chan.run.clone()))
+    }
+
+    async fn input_for(
+        &self,
+        run: Option<&str>,
+        req: InputRequest,
+    ) -> BackendResult<InputResponse> {
+        let val = self.call_once("input", input_payload(&req)?, run).await?;
+        Ok(dispatched(&val))
     }
 
     async fn resize(&self, req: ResizeRequest) -> BackendResult<ResizeResponse> {

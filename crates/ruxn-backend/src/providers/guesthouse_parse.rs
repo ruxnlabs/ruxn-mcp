@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::providers::remoteman::cert_der_fingerprint;
 use crate::transport::DisplayEndpoint;
+use crate::{BackendError, BackendResult};
 
 #[derive(Debug, Clone)]
 pub struct GuesthouseMachineMeta {
@@ -143,6 +144,10 @@ pub fn parse_list_json_output(
         #[serde(default)]
         running: bool,
         #[serde(default)]
+        paused: bool,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
         allow_mcp: Option<bool>,
         #[serde(default)]
         allow_mcp_exec: Option<bool>,
@@ -189,10 +194,16 @@ pub fn parse_list_json_output(
                 relay_tls: None,
                 relay_tls_fp: None,
             });
-            let state = if row.running {
-                TargetState::Running
-            } else {
-                TargetState::Off
+            let state = match row
+                .state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => parse_state(raw),
+                None if row.paused => TargetState::Paused,
+                None if row.running => TargetState::Running,
+                None => TargetState::Off,
             };
             let allow_mcp = row
                 .allow_mcp
@@ -312,11 +323,63 @@ fn parse_state(raw: &str) -> TargetState {
         .to_ascii_lowercase();
     match head.as_str() {
         "running" => TargetState::Running,
+        "paused" => TargetState::Paused,
         "off" => TargetState::Off,
         "starting" => TargetState::Starting,
         "stopping" => TargetState::Stopping,
         _ => TargetState::Unknown,
     }
+}
+
+pub fn parse_snapshots_json_output(out: &str) -> Option<Vec<SnapshotInfo>> {
+    #[derive(Deserialize)]
+    struct SnapRow {
+        name: String,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        taken: Option<serde_json::Value>,
+        #[serde(default)]
+        automatic: bool,
+    }
+    #[derive(Deserialize)]
+    struct Doc {
+        snapshots: Vec<SnapRow>,
+    }
+
+    let trimmed = out.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let doc: Doc = serde_json::from_str(trimmed).ok()?;
+    Some(
+        doc.snapshots
+            .into_iter()
+            .map(|row| {
+                let tag = row
+                    .tag
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| row.id.map(|id| id.to_string()));
+                let created_at = row.taken.and_then(|v| match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+                    serde_json::Value::Number(n) => n
+                        .as_i64()
+                        .map(|i| i.to_string())
+                        .or_else(|| n.as_u64().map(|u| u.to_string())),
+                    _ => None,
+                });
+                SnapshotInfo {
+                    name: row.name,
+                    tag,
+                    created_at,
+                    automatic: row.automatic,
+                }
+            })
+            .collect(),
+    )
 }
 
 pub fn parse_snapshots_output(out: &str) -> Vec<SnapshotInfo> {
@@ -356,12 +419,15 @@ pub fn parse_snapshots_output(out: &str) -> Vec<SnapshotInfo> {
     snaps
 }
 
-pub fn parse_share_output(out: &str) -> GpuShareResponse {
+/// What `share` says of each card, with the machines the model may know of. The program names them
+/// by name alone, so a line is left out unless every machine of that name in `machines` allows MCP
+/// control. The program's own text is not kept, as it has all of them.
+pub fn parse_share_output(out: &str, machines: &[GuesthouseTargetEntry]) -> GpuShareResponse {
     let trimmed = out.trim();
     if trimmed.is_empty() || trimmed.starts_with("No machine with a GPU is running") {
         return GpuShareResponse {
             cards: Vec::new(),
-            raw_text: Some(trimmed.to_owned()),
+            raw_text: Some(trimmed.lines().next().unwrap_or("").to_owned()),
         };
     }
     let mut cards: Vec<GpuCardShare> = Vec::new();
@@ -375,14 +441,17 @@ pub fn parse_share_output(out: &str) -> GpuShareResponse {
             });
         } else if let Some(card) = cards.last_mut() {
             let t = line.trim();
-            if let Some(rest) = t.strip_prefix("Whole card:") {
+            // The card's own line comes first, so one after it is a machine that is called so.
+            if let Some(rest) = t.strip_prefix("Whole card:")
+                && card.whole_card.is_empty()
+            {
                 card.whole_card = rest.trim().to_owned();
-            } else if let Some((m_name, m_summary)) = t.split_once(':') {
+            } else if let Some((name, summary)) = machine_of_line(t, machines) {
                 card.machines.push(MachineGpuShare {
-                    name: m_name.trim().to_owned(),
-                    summary: m_summary.trim().to_owned(),
+                    name: name.to_owned(),
+                    summary: summary.trim().to_owned(),
                 });
-            } else if !t.is_empty() {
+            } else if !t.is_empty() && !t.contains(':') {
                 card.note = Some(match &card.note {
                     Some(prev) => format!("{prev}; {t}"),
                     None => t.to_owned(),
@@ -392,8 +461,59 @@ pub fn parse_share_output(out: &str) -> GpuShareResponse {
     }
     GpuShareResponse {
         cards,
-        raw_text: Some(trimmed.to_owned()),
+        raw_text: None,
     }
+}
+
+/// The name and the share in a line `NAME: SHARE`, if the model may know of that machine. A name can
+/// have a colon in it, so the longest one that fits is the machine's.
+fn machine_of_line<'a>(
+    line: &'a str,
+    machines: &'a [GuesthouseTargetEntry],
+) -> Option<(&'a str, &'a str)> {
+    let after = |name: &str| line.strip_prefix(name)?.strip_prefix(':');
+    let name = machines
+        .iter()
+        .map(|m| m.target.name.as_str())
+        .filter(|name| after(name).is_some())
+        .max_by_key(|name| name.len())?;
+    let hidden = machines
+        .iter()
+        .any(|m| m.target.name == name && !m.allow_mcp);
+    if hidden {
+        return None;
+    }
+    Some((name, after(name)?))
+}
+
+/// The machine a caller means by `id`: the one with that id, or else the only one with that name.
+pub(crate) fn select_guesthouse_entry(
+    entries: Vec<GuesthouseTargetEntry>,
+    id: &str,
+) -> BackendResult<Option<GuesthouseTargetEntry>> {
+    let mut name_matches: Vec<GuesthouseTargetEntry> = Vec::new();
+    for entry in entries {
+        if entry.target.id == id {
+            return Ok(Some(entry));
+        }
+        if entry.target.name == id {
+            name_matches.push(entry);
+        }
+    }
+    match name_matches.len() {
+        0 => Ok(None),
+        1 => Ok(name_matches.into_iter().next()),
+        _ => Err(BackendError::Conflict(format!(
+            "target name '{id}' is ambiguous; use its machine id"
+        ))),
+    }
+}
+
+/// `asked` is the word the caller used, so an id is not answered with the machine's name.
+pub(crate) fn mcp_disabled_error(asked: &str) -> BackendError {
+    BackendError::Conflict(format!(
+        "MCP control is disabled for VM '{asked}'. Enable \"Allow MCP control\" in Guesthouse."
+    ))
 }
 
 pub fn kind_os(kind: TargetKind) -> &'static str {

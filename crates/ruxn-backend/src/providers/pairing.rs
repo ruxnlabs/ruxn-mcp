@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use crate::providers::guesthouse::IN_THE_LOG;
 use crate::providers::guesthouse_windows::{WindowsGuesthouseProvider, WindowsShareInfo};
 use crate::{BackendError, BackendResult};
 
@@ -25,6 +26,8 @@ const WINDOWS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WINDOWS_MAX_POLL_ERRORS: u32 = 3;
 const WINDOWS_DEADLINE_GRACE: Duration = Duration::from_secs(120);
 const VERB: &str = "mcp-pair";
+const NOT_FROM_HERE: &str = "this Guesthouse cannot open pairing from here: a person opens it in the \
+Guesthouse window (the machine's settings, Remote view)";
 
 /// A device that asked to pair and waits for an answer. Its `Debug` prints neither the name nor
 /// the digits, which go to no log.
@@ -146,7 +149,7 @@ impl Pairing {
             let mut said = String::new();
             let _ = stderr.read_to_string(&mut said).await;
             let _ = child.wait().await;
-            let ended = last_reason.unwrap_or_else(|| why(&said));
+            let ended = last_reason.unwrap_or_else(|| ended_without_a_reason(&said));
             let _ = says.send(PairState {
                 open: false,
                 waiting: None,
@@ -157,13 +160,11 @@ impl Pairing {
         let first = tokio::time::timeout(FIRST_WORD_WAIT, pairing.state.changed()).await;
         match (first, pairing.now().ended) {
             (Ok(Ok(())), None) => Ok(pairing),
-            (Ok(_), Some(said)) if said.contains(VERB) => Err(BackendError::NotSupported(
-                "this Guesthouse cannot open pairing from here: a person opens it in the Guesthouse \
-                 window (the machine's settings, Remote view)"
-                    .into(),
-            )),
+            (Ok(_), Some(said)) if said == NOT_FROM_HERE => Err(BackendError::NotSupported(said)),
             (Ok(_), Some(said)) => Err(BackendError::Provider(said)),
-            _ => Err(BackendError::Timeout("Guesthouse did not say that pairing was open".into())),
+            _ => Err(BackendError::Timeout(
+                "Guesthouse did not say that pairing was open".into(),
+            )),
         }
     }
 
@@ -321,13 +322,15 @@ fn apply_windows_info(
     None
 }
 
-/// The first line Guesthouse wrote about what went wrong, which is the one written for a person.
-fn why(said: &str) -> String {
-    let line = said.lines().map(str::trim).find(|line| !line.is_empty());
-    line.map_or_else(
-        || "pairing ended without a word".to_owned(),
-        |line| line.trim_start_matches("guesthouse-vm: ").to_owned(),
-    )
+/// Why a pairing is over when Guesthouse gave no reason in its answers. What it wrote besides goes
+/// to the log: it can name every machine, and this is told to the model.
+fn ended_without_a_reason(wrote: &str) -> String {
+    let line = wrote.lines().map(str::trim).find(|line| !line.is_empty());
+    if line.is_some_and(|line| line.contains(&format!("no command called {VERB}"))) {
+        return NOT_FROM_HERE.to_owned();
+    }
+    tracing::warn!("guesthouse-vm {VERB} ended: {wrote:?}");
+    format!("Guesthouse ended the pairing. {IN_THE_LOG}")
 }
 
 #[cfg(test)]
@@ -354,15 +357,11 @@ mod tests {
     }
 
     #[test]
-    fn what_went_wrong_is_guesthouse_s_first_line() {
-        assert_eq!(
-            why("\nRemote view is off for 'vm'. A person turns it on.\nmore\n"),
-            "Remote view is off for 'vm'. A person turns it on."
-        );
-        assert!(
-            why("guesthouse-vm: there is no command called mcp-pair.\n\nusage: ...").contains(VERB)
-        );
-        assert_eq!(why(""), "pairing ended without a word");
+    fn what_guesthouse_wrote_is_not_passed_on() {
+        let said = "guesthouse-vm: There is no machine called x. The machines are lab (Lab).";
+        assert!(!ended_without_a_reason(said).contains("lab"));
+        let old = "guesthouse-vm: there is no command called mcp-pair.\n\nusage: ...";
+        assert_eq!(ended_without_a_reason(old), NOT_FROM_HERE);
     }
 
     #[cfg(unix)]
@@ -393,7 +392,9 @@ mod tests {
         assert_eq!(pairing.now().ended.as_deref(), Some("accept"));
 
         let refused = Pairing::open(Some(&program), "other", 90).await;
-        assert!(matches!(refused, Err(BackendError::Provider(said)) if said == "wrong words"));
+        assert!(
+            matches!(refused, Err(BackendError::Provider(said)) if !said.contains("wrong words"))
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 

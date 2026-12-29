@@ -22,6 +22,7 @@ pub enum TargetKind {
 #[serde(rename_all = "snake_case")]
 pub enum TargetState {
     Running,
+    Paused,
     Off,
     Starting,
     Stopping,
