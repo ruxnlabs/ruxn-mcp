@@ -392,10 +392,17 @@ pub fn parse_snapshots_output(out: &str) -> Vec<SnapshotInfo> {
     let mut snaps = Vec::new();
     for line in out.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.ends_with("has no snapshots.") {
+        if trimmed.is_empty()
+            || trimmed.ends_with("has no snapshots.")
+            || trimmed.starts_with("not kept:")
+        {
             continue;
         }
         let automatic = trimmed.contains("(taken by Guesthouse before a start)");
+        if !automatic && let Some(macos_snap) = parse_macos_snapshot_text_line(trimmed) {
+            snaps.push(macos_snap);
+            continue;
+        }
         let main_part = trimmed
             .split("(taken by Guesthouse before a start)")
             .next()
@@ -423,6 +430,54 @@ pub fn parse_snapshots_output(out: &str) -> Vec<SnapshotInfo> {
         });
     }
     snaps
+}
+
+/// Parses a macOS `guesthouse-vm snapshots <id>` text line:
+/// `1      before  (taken 1766900000, 1.2 GiB[, taken while running...])`
+fn parse_macos_snapshot_text_line(trimmed: &str) -> Option<SnapshotInfo> {
+    if trimmed.contains("(taken by Guesthouse before a start)") {
+        return None;
+    }
+    let (head, tail) = trimmed.rsplit_once("  (taken ")?;
+    let inner = tail.strip_suffix(')')?;
+    let (taken_raw, _size_and_rest) = inner.split_once(", ")?;
+    let taken_raw = taken_raw.trim();
+    if !is_macos_snapshot_timestamp(taken_raw) {
+        return None;
+    }
+    let first_ws = head.find(char::is_whitespace)?;
+    let id = &head[..first_ws];
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let name = head[first_ws..].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let automatic = name.starts_with("Automatic:");
+    Some(SnapshotInfo {
+        name: name.to_owned(),
+        tag: Some(id.to_owned()),
+        created_at: Some(taken_raw.to_owned()),
+        automatic,
+    })
+}
+
+fn is_macos_snapshot_timestamp(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // ISO-8601 date prefix: YYYY-MM-DD...
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 /// What `share` says of each card, with the machines the model may know of. The program names them
@@ -532,10 +587,17 @@ pub fn kind_os(kind: TargetKind) -> &'static str {
 }
 
 fn default_target_capabilities() -> Vec<String> {
-    vec![
-        "lifecycle".into(),
-        "throwaway".into(),
-        "snapshots".into(),
-        "gpu_share".into(),
-    ]
+    #[cfg(target_os = "macos")]
+    {
+        vec!["lifecycle".into(), "throwaway".into(), "snapshots".into()]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            "lifecycle".into(),
+            "throwaway".into(),
+            "snapshots".into(),
+            "gpu_share".into(),
+        ]
+    }
 }

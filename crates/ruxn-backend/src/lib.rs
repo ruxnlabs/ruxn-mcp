@@ -175,6 +175,10 @@ pub trait Backend: Send + Sync {
             "pairing for '{id}' can't be opened from here"
         )))
     }
+    /// Whether this backend exposes the `gpu_share` tool in MCP tool discovery.
+    fn advertises_gpu_share(&self) -> bool {
+        true
+    }
     async fn status_summary(&self) -> ProviderStatus;
 }
 

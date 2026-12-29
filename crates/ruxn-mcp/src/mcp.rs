@@ -356,6 +356,11 @@ impl McpServer {
             "ping" => Some(Ok(json!({}))),
             "tools/list" => {
                 let mut tools = list_tool_definitions();
+                if !self.backend.advertises_gpu_share() {
+                    tools.retain(|tool| {
+                        tool.get("name").and_then(Value::as_str) != Some("gpu_share")
+                    });
+                }
                 tools.push(SecureInputs::tool_definition());
                 tools.push(PairDevices::tool_definition());
                 Some(Ok(json!({ "tools": tools })))

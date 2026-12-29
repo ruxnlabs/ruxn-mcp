@@ -894,18 +894,30 @@ async fn gpu_share_names_only_machines_the_model_may_use() {
         Work: 5% GPU, 1 GiB\n  Secret Lab: 20% GPU, 3 GiB\n  Work: secret: 9% GPU\n  \
         Twin: 1% GPU\n  Unread: 2% GPU\n";
     std::fs::write(stand.path("share"), said).unwrap();
-    let share = stand.backend().gpu_share().await.unwrap();
-    let card = &share.cards[0];
-    assert_eq!(card.name, "RTX 5090");
-    assert_eq!(card.note.as_deref(), Some("The card's note."));
-    assert_eq!(card.whole_card, "25% GPU, 4 GiB / 32 GiB");
-    let named: Vec<_> = card
-        .machines
-        .iter()
-        .map(|m| (m.name.as_str(), m.summary.as_str()))
-        .collect();
-    assert_eq!(named, [("Work", "5% GPU, 1 GiB")]);
-    assert_eq!(share.raw_text, None, "it would name them all");
+    #[cfg(target_os = "macos")]
+    {
+        let err = stand.backend().gpu_share().await.unwrap_err();
+        assert!(matches!(err, BackendError::NotSupported(_)), "{err}");
+        assert!(
+            stand.calls(&["share"]).is_empty(),
+            "macOS must reject gpu_share before invoking guesthouse-vm share"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let share = stand.backend().gpu_share().await.unwrap();
+        let card = &share.cards[0];
+        assert_eq!(card.name, "RTX 5090");
+        assert_eq!(card.note.as_deref(), Some("The card's note."));
+        assert_eq!(card.whole_card, "25% GPU, 4 GiB / 32 GiB");
+        let named: Vec<_> = card
+            .machines
+            .iter()
+            .map(|m| (m.name.as_str(), m.summary.as_str()))
+            .collect();
+        assert_eq!(named, [("Work", "5% GPU, 1 GiB")]);
+        assert_eq!(share.raw_text, None, "it would name them all");
+    }
 }
 
 fn a_wait() -> InputRequest {

@@ -514,4 +514,22 @@ fn stdio_exec_denies_admin_and_opt_in_and_hides_dyld_stderr() {
         !cp_prefixed_text.contains("SecretLab") && !cp_prefixed_text.contains("secretuser"),
         "cp prefixed mcp-agent stderr leaked VM name or username: {cp_prefixed_text:?}"
     );
+
+    // 6. On macOS local backend, tools/list omits gpu_share and direct calls return NotSupported.
+    #[cfg(target_os = "macos")]
+    {
+        let listed = h.client.send_request("tools/list", json!({}));
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"gpu_share"),
+            "macOS local tools/list must omit gpu_share: {names:?}"
+        );
+        let direct_share = h.client.call_tool("gpu_share", json!({}));
+        h.assert_tool_error(&direct_share, "not supported:");
+    }
 }

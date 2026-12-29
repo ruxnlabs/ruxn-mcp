@@ -448,19 +448,46 @@ fn lens_store_dir_prefers_explicit_env_then_platform_default() {
         Some(PathBuf::from("/gh/lens"))
     );
 
-    assert_eq!(
-        lens_store_dir_from_env(
-            None,
-            None,
-            Some(OsString::from("/home/u")),
-            Some(OsString::from("/xdg/state")),
-        ),
-        Some(PathBuf::from("/xdg/state/guesthouse/lens"))
-    );
-    assert_eq!(
-        lens_store_dir_from_env(None, None, Some(OsString::from("/home/u")), None),
-        Some(PathBuf::from("/home/u/.local/state/guesthouse/lens"))
-    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            lens_store_dir_from_env(
+                None,
+                None,
+                Some(OsString::from("/Users/u")),
+                Some(OsString::from("/xdg/state")),
+            ),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/Guesthouse/Lens"
+            ))
+        );
+        assert_eq!(
+            lens_store_dir_from_env(
+                None,
+                None,
+                Some(OsString::new()),
+                Some(OsString::from("/xdg/state"))
+            ),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            lens_store_dir_from_env(
+                None,
+                None,
+                Some(OsString::from("/home/u")),
+                Some(OsString::from("/xdg/state")),
+            ),
+            Some(PathBuf::from("/xdg/state/guesthouse/lens"))
+        );
+        assert_eq!(
+            lens_store_dir_from_env(None, None, Some(OsString::from("/home/u")), None),
+            Some(PathBuf::from("/home/u/.local/state/guesthouse/lens"))
+        );
+    }
 }
 
 fn make_executable(path: &Path) {
@@ -505,6 +532,7 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
             Some(gh_lens_bin.as_os_str().to_owned()),
             || Some(bundled_bin.clone()),
             || Some(path_bin.clone()),
+            || None,
             Some(home_dir.as_os_str().to_owned()),
         ),
         Some(lens_bin.clone())
@@ -518,15 +546,41 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
             Some(gh_lens_bin.as_os_str().to_owned()),
             || Some(bundled_bin.clone()),
             || Some(path_bin.clone()),
+            || None,
             Some(home_dir.as_os_str().to_owned()),
         ),
         Some(gh_lens_bin.clone())
     );
 
-    // Non-executable (0644 / 0601) GUESTHOUSE_LENS_BIN falls back through bundled -> PATH -> home.
-    #[cfg(unix)]
+    // Nonexistent or non-executable (0644 / 0601) GUESTHOUSE_LENS_BIN falls back through
+    // bundled -> PATH -> app helper -> home without shadowing a working helper.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
     {
         use std::os::unix::fs::PermissionsExt;
+
+        let sys_helpers = root.join("Applications/Guesthouse.app/Contents/Helpers");
+        let user_helpers = home_dir.join("Applications/Guesthouse.app/Contents/Helpers");
+        std::fs::create_dir_all(&user_helpers).unwrap();
+        let user_lens = user_helpers.join("lens");
+        std::fs::write(&user_lens, "stub").unwrap();
+        make_executable(&user_lens);
+
+        assert_eq!(
+            discover_lens_cli_with(
+                None,
+                Some(missing.as_os_str().to_owned()),
+                || None,
+                || None,
+                || crate::transport::discover_app_helper_in(
+                    "lens",
+                    &sys_helpers,
+                    Some(&user_helpers),
+                ),
+                Some(home_dir.as_os_str().to_owned()),
+            ),
+            Some(user_lens.clone())
+        );
+
         let non_exec = root.join("non-exec-lens");
         std::fs::write(&non_exec, "not executable").unwrap();
         for mode in [0o644u32, 0o601u32] {
@@ -536,16 +590,21 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
                     None,
                     Some(non_exec.as_os_str().to_owned()),
                     || None,
-                    || Some(path_bin.clone()),
+                    || None,
+                    || crate::transport::discover_app_helper_in(
+                        "lens",
+                        &sys_helpers,
+                        Some(&user_helpers),
+                    ),
                     Some(home_dir.as_os_str().to_owned()),
                 ),
-                Some(path_bin.clone()),
-                "mode {mode:#o} override must not shadow working binary"
+                Some(user_lens.clone()),
+                "mode {mode:#o} override must not shadow working helper"
             );
         }
     }
 
-    // Without bundled/PATH, prefers executable ~/.local/bin/lens then
+    // Without bundled/PATH/app helper, prefers executable ~/.local/bin/lens then
     // ~/.local/lib/guesthouse/current/lens (skipping non-executable ~/.local/bin/lens).
     #[cfg(unix)]
     {
@@ -555,6 +614,7 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
             discover_lens_cli_with(
                 None,
                 None,
+                || None,
                 || None,
                 || None,
                 Some(home_dir.as_os_str().to_owned()),
@@ -569,6 +629,7 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
             None,
             || None,
             || None,
+            || None,
             Some(home_dir.as_os_str().to_owned()),
         ),
         Some(local_bin.clone())
@@ -578,6 +639,7 @@ fn discover_lens_cli_prefers_env_then_bundled_path_app_helper_and_home() {
         discover_lens_cli_with(
             None,
             None,
+            || None,
             || None,
             || None,
             Some(home_dir.as_os_str().to_owned()),
@@ -606,6 +668,36 @@ fn scrub_host_paths_handles_unicode_backticks_and_macos_data_volume() {
         sanitize_text_strict("relative café/logs/run.txt", &[], &mut r),
         "relative café/logs/run.txt"
     );
+
+    let mut variants = Vec::new();
+    push_sensitive_path_variants(
+        &mut variants,
+        Path::new("/System/Volumes/Data/Users/jörg/Library/Application Support/Guesthouse/Lens"),
+    );
+    assert!(
+        variants
+            .iter()
+            .any(|p| p
+                == "/System/Volumes/Data/Users/jörg/Library/Application Support/Guesthouse/Lens"),
+        "{variants:?}"
+    );
+    assert!(
+        variants
+            .iter()
+            .any(|p| p == "/Users/jörg/Library/Application Support/Guesthouse/Lens"),
+        "{variants:?}"
+    );
+    variants.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+    variants.dedup();
+
+    let scrubbed = sanitize_text_strict(
+        "prefix /System/Volumes/Data/Users/jörg/Library/Application Support/Guesthouse/Lens/vms/a and /Users/jörg/Library/Application Support/Guesthouse/Lens/vms/b",
+        &variants,
+        &mut r,
+    );
+    assert!(!scrubbed.contains("jörg"), "{scrubbed}");
+    assert!(!scrubbed.contains("Application Support"), "{scrubbed}");
+    assert!(!scrubbed.contains("/System/Volumes/Data"), "{scrubbed}");
 }
 
 #[test]

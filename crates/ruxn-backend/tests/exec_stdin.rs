@@ -1364,7 +1364,27 @@ exec sleep 30"#,
                 );
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "state=,comm=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            if out.status.success() {
+                let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !line.is_empty() {
+                    assert!(
+                        !line.starts_with('Z'),
+                        "child {pid} left as zombie (ps: {line})"
+                    );
+                    assert!(
+                        !line.contains("sleep") && !line.contains("guesthouse-vm"),
+                        "child {pid} was not killed/reaped (ps: {line})"
+                    );
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = pid;
     }
 
@@ -1458,7 +1478,32 @@ exec sleep 30"#,
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let reap_deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let out = std::process::Command::new("/bin/ps")
+                    .args(["-o", "state=,comm=", "-p", &pid.to_string()])
+                    .output()
+                    .unwrap();
+                let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !out.status.success() || line.is_empty() {
+                    break;
+                }
+                let still_ours = line.starts_with('Z')
+                    || line.contains("sleep")
+                    || line.contains("guesthouse-vm");
+                if !still_ours {
+                    break;
+                }
+                assert!(
+                    Instant::now() < reap_deadline,
+                    "child {pid} left alive or zombie after future drop (ps: {line})"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = pid;
     }
 

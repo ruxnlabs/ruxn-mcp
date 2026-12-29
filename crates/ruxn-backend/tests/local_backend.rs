@@ -16,7 +16,7 @@ use ruxn_api::{
 use ruxn_backend::providers::guesthouse::GuesthouseProvider;
 use ruxn_backend::providers::guesthouse_parse::{
     GuesthouseMachineMeta, parse_list_json_output, parse_share_output, parse_snapshots_json_output,
-    read_machine_meta,
+    parse_snapshots_output, read_machine_meta,
 };
 use ruxn_backend::providers::guesthouse_windows::{
     ControlPipeTransport, WindowsGuesthouseProvider,
@@ -159,8 +159,28 @@ async fn local_backend_discovers_providers() {
         backend.list_snapshots("win-11").await.unwrap()[0].name,
         "clean"
     );
-    let share = backend.gpu_share().await.unwrap();
-    assert_eq!(share.cards[0].name, "RTX 5090");
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!win.capabilities.iter().any(|c| c == "gpu_share"));
+        assert!(
+            !backend
+                .capabilities()
+                .await
+                .unwrap()
+                .features
+                .iter()
+                .any(|f| f == "gpu_share")
+        );
+        assert!(matches!(
+            backend.gpu_share().await,
+            Err(BackendError::NotSupported(_))
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let share = backend.gpu_share().await.unwrap();
+        assert_eq!(share.cards[0].name, "RTX 5090");
+    }
 
     // What a copy and its ttl_seconds do is in tests/guard.rs.
     backend
@@ -1457,7 +1477,27 @@ esac
             );
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "state=,comm=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !line.is_empty() {
+                assert!(
+                    !line.starts_with('Z'),
+                    "child {pid} left as zombie (ps: {line})"
+                );
+                assert!(
+                    !line.contains("sleep") && !line.contains("guesthouse-vm"),
+                    "child {pid} was not killed/reaped (ps: {line})"
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pid;
 }
 
@@ -1572,7 +1612,30 @@ esac
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "state=,comm=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !out.status.success() || line.is_empty() {
+                break;
+            }
+            let still_ours =
+                line.starts_with('Z') || line.contains("sleep") || line.contains("guesthouse-vm");
+            if !still_ours {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("child {pid} left alive or zombie after cancel (ps: {line})");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = pid;
 }
 
@@ -1810,6 +1873,7 @@ esac
     assert_eq!(lines[1]["op"], "cp_in");
     assert_eq!(lines[1]["timeout_ms"], 120_000);
 }
+
 #[test]
 fn parse_share_output_handles_linux_gpu_lines() {
     let entries = parse_list_json_output(
@@ -1840,6 +1904,15 @@ fn parse_list_json_handles_paused_and_unresponsive_states() {
     assert_eq!(parsed[0].target.state, TargetState::Paused);
     assert_eq!(parsed[1].target.state, TargetState::Paused);
     assert_eq!(parsed[2].target.state, TargetState::Unknown);
+    #[cfg(target_os = "macos")]
+    assert!(
+        !parsed[0]
+            .target
+            .capabilities
+            .iter()
+            .any(|c| c == "gpu_share")
+    );
+    #[cfg(not(target_os = "macos"))]
     assert!(
         parsed[0]
             .target
@@ -1868,6 +1941,51 @@ fn parse_snapshots_json_handles_macos_format() {
     assert_eq!(snaps[1].tag.as_deref(), Some("2"));
     assert_eq!(snaps[1].created_at.as_deref(), Some("2026-12-28T12:00:00Z"));
     assert!(snaps[1].automatic);
+}
+
+#[test]
+fn parse_snapshots_text_handles_macos_format_and_drops_not_kept_host_paths() {
+    let text = "\
+1      before  (taken 1766900000, 1.2 GiB, taken while running)\n\
+       not kept: /Users/alice/External/extra.img (on another volume)\n\
+2      Automatic: update  (taken 1766900100, 0.5 GiB)\n";
+    let snaps = parse_snapshots_output(text);
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0].name, "before");
+    assert_eq!(snaps[0].tag.as_deref(), Some("1"));
+    assert_eq!(snaps[0].created_at.as_deref(), Some("1766900000"));
+    assert!(!snaps[0].automatic);
+    assert_eq!(snaps[1].name, "Automatic: update");
+    assert_eq!(snaps[1].tag.as_deref(), Some("2"));
+    assert!(snaps[1].automatic);
+    assert!(
+        snaps
+            .iter()
+            .all(|s| !s.name.contains("/Users/") && !s.name.contains("not kept")),
+        "host path leaked into snapshot names: {snaps:?}"
+    );
+
+    // Numeric-leading Linux automatic snapshot lines (including with two spaces before the marker)
+    // must keep their Linux date, tag, and automatic flag rather than being parsed as macOS IDs.
+    let linux_text = "\
+3 December 2026, 12:00: clean [snap-1] (taken by Guesthouse before a start)\n\
+3 December 2026, 12:05: clean2 [snap-2]  (taken by Guesthouse before a start)\n";
+    let linux_snaps = parse_snapshots_output(linux_text);
+    assert_eq!(linux_snaps.len(), 2);
+    assert_eq!(linux_snaps[0].name, "clean");
+    assert_eq!(linux_snaps[0].tag.as_deref(), Some("snap-1"));
+    assert_eq!(
+        linux_snaps[0].created_at.as_deref(),
+        Some("3 December 2026, 12:00")
+    );
+    assert!(linux_snaps[0].automatic);
+    assert_eq!(linux_snaps[1].name, "clean2");
+    assert_eq!(linux_snaps[1].tag.as_deref(), Some("snap-2"));
+    assert_eq!(
+        linux_snaps[1].created_at.as_deref(),
+        Some("3 December 2026, 12:05")
+    );
+    assert!(linux_snaps[1].automatic);
 }
 
 #[cfg(unix)]

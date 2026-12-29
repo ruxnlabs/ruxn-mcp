@@ -20,6 +20,10 @@ use crate::{BackendError, BackendResult};
 
 /// How much longer than the request may take the whole call to `guesthouse-vm` may, from its start on: the program's
 /// start, [`WRITE_TIMEOUT`] and [`ANSWER_AFTER_TIME`]. The wait for the guest's agent is part of the request's time.
+/// On macOS, `exec` starts its guest timer only after `OPEN` (adding connect + cancel grace), so allow 20 s.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_OUTER_GRACE: Duration = Duration::from_secs(20);
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_OUTER_GRACE: Duration = Duration::from_secs(15);
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(4);
 pub const DEFAULT_UPLOAD_CANCEL_GRACE: Duration = Duration::from_secs(9);
@@ -1306,6 +1310,9 @@ mod tests {
 
     #[test]
     fn default_grace_constants_match_contract() {
+        #[cfg(target_os = "macos")]
+        let expected_outer = Duration::from_secs(20);
+        #[cfg(not(target_os = "macos"))]
         let expected_outer = Duration::from_secs(15);
         assert_eq!(DEFAULT_OUTER_GRACE, expected_outer);
         assert_eq!(DEFAULT_CANCEL_GRACE, Duration::from_secs(4));
@@ -1544,7 +1551,30 @@ mod tests {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let out = std::process::Command::new("/bin/ps")
+                    .args(["-o", "state=,comm=", "-p", &pid.to_string()])
+                    .output()
+                    .unwrap();
+                let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !out.status.success() || line.is_empty() {
+                    break;
+                }
+                let still_ours =
+                    line.starts_with('Z') || line.contains("sleep") || line.contains("sh");
+                if !still_ours {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    panic!("child {pid} was not killed/reaped (ps: {line})");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = pid;
     }
 }

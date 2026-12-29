@@ -449,8 +449,9 @@ impl Backend for LocalBackend {
                 "resize".to_owned(),
                 "clipboard".to_owned(),
                 "stream_token".to_owned(),
-                "gpu_share".to_owned(),
             ]);
+            #[cfg(not(target_os = "macos"))]
+            features.push("gpu_share".to_owned());
         }
         if self.guesthouse.has_lifecycle() {
             features.extend([
@@ -851,6 +852,10 @@ impl Backend for LocalBackend {
         } else {
             Pairing::open(self.guesthouse.vm_bin.as_deref(), &handle, seconds).await
         }
+    }
+
+    fn advertises_gpu_share(&self) -> bool {
+        !cfg!(target_os = "macos")
     }
 
     async fn status_summary(&self) -> ProviderStatus {
