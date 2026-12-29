@@ -1,3 +1,12 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use serde::Serialize;
+
+use crate::exec::{
+    CpRequest, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, MAX_AGENT_WAIT_MS, MAX_EXEC_PAYLOAD_BYTES,
+    MAX_EXEC_TIMEOUT_MS, MAX_PATH_BYTES, is_false,
+};
 use crate::input::{
     ClipboardRequest, InputAction, InputRequest, ResizeRequest, ScreenshotParams, StepRequest,
 };
@@ -11,6 +20,7 @@ pub const MIN_DISPLAY_DIM: u32 = 64;
 pub const MAX_DISPLAY_DIM: u32 = 8192;
 pub const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ID_LEN: usize = 128;
+pub const MAX_FOLDER_NAME_LEN: usize = 64;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ValidationError {
@@ -131,6 +141,423 @@ pub fn validate_snapshot_request(req: &CreateSnapshotRequest) -> Result<(), Vali
     validate_identifier("snapshot name", &req.name)
 }
 
+pub fn validate_folder_name(name: &str) -> Result<(), ValidationError> {
+    if name.is_empty() || name.len() > MAX_FOLDER_NAME_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "folder name length must be 1..={MAX_FOLDER_NAME_LEN}"
+        )));
+    }
+    if name.starts_with('-') {
+        return Err(ValidationError::Invalid(
+            "folder name cannot start with '-'".into(),
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(ValidationError::Invalid(
+            "folder name may contain only ASCII letters, digits, '_' and '-'".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_exec_request(req: &ExecRequest) -> Result<(), ValidationError> {
+    if req.command.is_empty() {
+        return Err(ValidationError::Invalid("command cannot be empty".into()));
+    }
+    if req.command.contains('\0') {
+        return Err(ValidationError::Invalid(
+            "command cannot contain NUL byte".into(),
+        ));
+    }
+    for arg in &req.args {
+        if arg.contains('\0') {
+            return Err(ValidationError::Invalid(
+                "args cannot contain NUL byte".into(),
+            ));
+        }
+    }
+    if let Some(cwd) = &req.cwd {
+        if cwd.is_empty() {
+            return Err(ValidationError::Invalid("cwd cannot be empty".into()));
+        }
+        if cwd.contains('\0') {
+            return Err(ValidationError::Invalid(
+                "cwd cannot contain NUL byte".into(),
+            ));
+        }
+    }
+    for (k, v) in &req.env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(ValidationError::Invalid(
+                "env key must be non-empty and cannot contain '=' or NUL byte".into(),
+            ));
+        }
+        if v.contains('\0') {
+            return Err(ValidationError::Invalid(
+                "env value cannot contain NUL byte".into(),
+            ));
+        }
+    }
+    if let Some(ms) = req.timeout_ms
+        && !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)
+    {
+        return Err(ValidationError::Invalid(format!(
+            "timeout_ms must be 1..={MAX_EXEC_TIMEOUT_MS}"
+        )));
+    }
+
+    validate_wait(req.wait_ms)?;
+    if req.admin && req.desktop {
+        return Err(ValidationError::Invalid(
+            "desktop and admin cannot be combined: the desktop session is its user's, without administrator rights"
+                .into(),
+        ));
+    }
+
+    let mut raw_bytes = req.command.len();
+    for arg in &req.args {
+        raw_bytes = raw_bytes.saturating_add(arg.len());
+    }
+    if let Some(cwd) = &req.cwd {
+        raw_bytes = raw_bytes.saturating_add(cwd.len());
+    }
+    for (k, v) in &req.env {
+        raw_bytes = raw_bytes.saturating_add(k.len()).saturating_add(v.len());
+    }
+    if raw_bytes > MAX_EXEC_PAYLOAD_BYTES {
+        return Err(ValidationError::Invalid(format!(
+            "exec request exceeds {MAX_EXEC_PAYLOAD_BYTES} bytes"
+        )));
+    }
+    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
+    let wire_v1 = WireExecV1 {
+        kind: "exec",
+        command: &req.command,
+        args: &req.args,
+        cwd: req.cwd.as_deref(),
+        env: EnvPairs(&req.env),
+        admin: req.admin,
+        desktop: req.desktop,
+        timeout_ms: Some(timeout_ms),
+    };
+    check_serialized_size(&wire_v1, MAX_EXEC_PAYLOAD_BYTES)?;
+
+    let wire_v2 = WireExecV2 {
+        op: "exec",
+        argv: Argv {
+            command: &req.command,
+            args: &req.args,
+        },
+        cwd: req.cwd.as_deref(),
+        env: &req.env,
+        admin: req.admin,
+        desktop: req.desktop,
+        timeout_ms: Some(timeout_ms),
+    };
+    check_serialized_size(&wire_v2, MAX_EXEC_PAYLOAD_BYTES)?;
+    Ok(())
+}
+
+struct EnvPairs<'a>(&'a BTreeMap<String, String>);
+
+impl Serialize for EnvPairs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+}
+
+struct Argv<'a> {
+    command: &'a str,
+    args: &'a [String],
+}
+
+impl Serialize for Argv<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer
+            .collect_seq(std::iter::once(self.command).chain(self.args.iter().map(String::as_str)))
+    }
+}
+
+/// Wire shape of Guesthouse v1 `OpenKind::Exec(ExecOpen)` (`shared/guest-exec/src/messages.rs`).
+#[derive(Serialize)]
+struct WireExecV1<'a> {
+    kind: &'static str,
+    command: &'a str,
+    args: &'a [String],
+    cwd: Option<&'a str>,
+    env: EnvPairs<'a>,
+    admin: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    desktop: bool,
+    timeout_ms: Option<u64>,
+}
+
+/// Wire shape of Guesthouse v2 `OpenRequestV2::Exec` (`shared/guest-exec/src/v2.rs`).
+/// `admin` is serialized unconditionally to match `OpenRequestV2::Exec` (`#[serde(default)]`).
+#[derive(Serialize)]
+struct WireExecV2<'a> {
+    op: &'static str,
+    argv: Argv<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: &'a BTreeMap<String, String>,
+    admin: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    desktop: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+}
+
+struct BoundedByteCounter {
+    count: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("exec payload limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_serialized_size<T: Serialize>(value: &T, limit: usize) -> Result<(), ValidationError> {
+    let mut counter = BoundedByteCounter {
+        count: 0,
+        limit,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(()),
+        Err(_) if counter.exceeded => Err(ValidationError::Invalid(format!(
+            "exec request exceeds {limit} bytes"
+        ))),
+        Err(_) => Err(ValidationError::Invalid(
+            "failed to serialize exec request".into(),
+        )),
+    }
+}
+
+/// Returns true if a validated relative `host_path` contains any hidden (dot-prefixed) component.
+pub fn path_has_hidden_component(path: &str) -> bool {
+    path != "." && path.split('/').any(|seg| seg.starts_with('.'))
+}
+
+/// Returns true if `path` obeys the relative-name contract for structured `cp` entry notices.
+pub fn is_valid_relative_cp_entry(path: &str) -> bool {
+    validate_relative_cp_entry(path).is_ok()
+}
+
+fn is_disallowed_quote_char(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '`'
+            | '\u{2018}'..='\u{201F}'
+            | '\u{00AB}'
+            | '\u{00BB}'
+            | '\u{2039}'
+            | '\u{203A}'
+            | '\u{300C}'..='\u{3011}'
+            | '\u{FF02}'
+            | '\u{FF07}'
+    )
+}
+
+fn has_non_apostrophe_single_quote(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\'' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+            if !(prev_alnum && next_alnum) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_attached_cli_flag(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_whitespace()
+            && bytes[i + 1] == b'-'
+            && !bytes[i + 2].is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_segment_start(segment: &str, first: char) -> bool {
+    if first.is_alphanumeric() || matches!(first, '.' | '_') {
+        return true;
+    }
+    first == '@' && segment.chars().nth(1).is_some_and(char::is_alphanumeric)
+}
+
+fn is_valid_segment_end(segment: &str, last: char, is_final: bool) -> bool {
+    if last.is_alphanumeric()
+        || matches!(last, '.' | '_' | '+')
+        || crate::redact::is_combining_mark(last)
+    {
+        return true;
+    }
+    if last == ')' {
+        return segment.contains('(');
+    }
+    if last == ']' {
+        return segment.contains('[') || is_final;
+    }
+    false
+}
+
+fn validate_relative_cp_entry(path: &str) -> Result<(), ValidationError> {
+    let err = || ValidationError::Invalid("cp entry must be a relative path".into());
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return Err(err());
+    }
+    if path.contains('\\')
+        || path.chars().any(|c| {
+            c.is_control()
+                || is_disallowed_quote_char(c)
+                || matches!(c, ':' | '<' | '>' | '|' | '?' | '*' | ';' | '=' | '~')
+        })
+        || has_non_apostrophe_single_quote(path)
+    {
+        return Err(err());
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return Err(err());
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(err());
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let last_idx = segments.len() - 1;
+    for (idx, segment) in segments.iter().enumerate() {
+        if segment.is_empty() || *segment == "." || *segment == ".." {
+            return Err(err());
+        }
+        if segment.trim() != *segment {
+            return Err(err());
+        }
+        let Some(first) = segment.chars().next() else {
+            return Err(err());
+        };
+        let Some(last) = segment.chars().last() else {
+            return Err(err());
+        };
+        if !is_valid_segment_start(segment, first) {
+            return Err(err());
+        }
+        let is_final = idx == last_idx;
+        if !is_valid_segment_end(segment, last, is_final) {
+            return Err(err());
+        }
+        if !is_final && has_attached_cli_flag(segment) {
+            return Err(err());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_cp_request(req: &CpRequest) -> Result<(), ValidationError> {
+    validate_folder_name(&req.folder)?;
+    validate_relative_host_path(&req.host_path)?;
+    if req.guest_path.is_empty() {
+        return Err(ValidationError::Invalid(
+            "guest_path cannot be empty".into(),
+        ));
+    }
+    if req.guest_path.len() > MAX_PATH_BYTES {
+        return Err(ValidationError::Invalid(format!(
+            "guest_path exceeds {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if req.guest_path.contains('\0') {
+        return Err(ValidationError::Invalid(
+            "guest_path cannot contain NUL byte".into(),
+        ));
+    }
+    if let Some(ms) = req.timeout_ms
+        && !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)
+    {
+        return Err(ValidationError::Invalid(format!(
+            "timeout_ms must be 1..={MAX_EXEC_TIMEOUT_MS}"
+        )));
+    }
+    validate_wait(req.wait_ms)
+}
+
+fn validate_wait(wait_ms: Option<u64>) -> Result<(), ValidationError> {
+    match wait_ms {
+        Some(ms) if !(1..=MAX_AGENT_WAIT_MS).contains(&ms) => Err(ValidationError::Invalid(
+            format!("wait_ms must be 1..={MAX_AGENT_WAIT_MS}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_relative_host_path(path: &str) -> Result<(), ValidationError> {
+    if path.is_empty() {
+        return Err(ValidationError::Invalid("host_path cannot be empty".into()));
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return Err(ValidationError::Invalid(format!(
+            "host_path exceeds {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if path.contains('\0') {
+        return Err(ValidationError::Invalid(
+            "host_path cannot contain NUL byte".into(),
+        ));
+    }
+    if path.contains('\\') {
+        return Err(ValidationError::Invalid(
+            "host_path cannot contain '\\'".into(),
+        ));
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(ValidationError::Invalid(
+            "host_path must be relative and cannot start or end with '/'".into(),
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ValidationError::Invalid(
+            "host_path cannot have a Windows drive prefix".into(),
+        ));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return Err(ValidationError::Invalid(
+                "host_path cannot contain empty path segments".into(),
+            ));
+        }
+        if segment == "." || segment == ".." {
+            return Err(ValidationError::Invalid(
+                "host_path cannot contain '.' or '..' components".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_action(action: &InputAction) -> Result<(), ValidationError> {
     match action {
         InputAction::Move { x, y } => check_pair(*x, *y),
@@ -198,7 +625,10 @@ fn check_pair(a: f32, b: f32) -> Result<(), ValidationError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::exec::CpDirection;
     use crate::input::{CoordSpace, MouseButton};
 
     #[test]
@@ -231,5 +661,381 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_screenshot_params(&bad_shot).is_err());
+    }
+
+    #[test]
+    fn validates_folder_names() {
+        assert!(validate_folder_name("in").is_ok());
+        assert!(validate_folder_name("build_out-01").is_ok());
+        assert!(validate_folder_name(&"a".repeat(64)).is_ok());
+        assert!(validate_folder_name("").is_err());
+        assert!(validate_folder_name(&"a".repeat(65)).is_err());
+        assert!(validate_folder_name("-in").is_err());
+        assert!(validate_folder_name("a/b").is_err());
+        assert!(validate_folder_name("a.b").is_err());
+        assert!(validate_folder_name("a b").is_err());
+    }
+
+    #[test]
+    fn validates_exec_request_and_never_echoes_env_values() {
+        let base = ExecRequest {
+            command: "/bin/echo".into(),
+            args: vec!["hi".into()],
+            cwd: Some("/tmp".into()),
+            env: BTreeMap::from([("KEY".into(), "val".into())]),
+            admin: false,
+            desktop: false,
+            timeout_ms: Some(1000),
+            wait_ms: None,
+        };
+        assert!(validate_exec_request(&base).is_ok());
+
+        // Empty command and NUL bytes
+        let mut bad = base.clone();
+        bad.command = String::new();
+        assert!(validate_exec_request(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.command = "/bin/e\0cho".into();
+        assert!(validate_exec_request(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.args = vec!["a\0b".into()];
+        assert!(validate_exec_request(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.cwd = Some(String::new());
+        assert!(validate_exec_request(&bad).is_err());
+
+        let mut bad = base.clone();
+        bad.cwd = Some("/tmp/\0x".into());
+        assert!(validate_exec_request(&bad).is_err());
+
+        // Bad env keys & values: never echo env value in error message
+        let secret = "top-secret-env-value-999";
+        for bad_key in ["", "A=B", "A\0B"] {
+            let mut req = base.clone();
+            req.env = BTreeMap::from([(bad_key.into(), secret.into())]);
+            let err = validate_exec_request(&req).unwrap_err().to_string();
+            assert!(!err.contains(secret), "leaked secret in error: {err}");
+        }
+        let mut bad_val = base.clone();
+        bad_val.env = BTreeMap::from([("TOKEN".into(), format!("{secret}\0tail"))]);
+        let err = validate_exec_request(&bad_val).unwrap_err().to_string();
+        assert!(!err.contains(secret), "leaked secret in error: {err}");
+
+        // Timeout bounds
+        let mut zero_timeout = base.clone();
+        zero_timeout.timeout_ms = Some(0);
+        assert!(validate_exec_request(&zero_timeout).is_err());
+
+        let mut over_timeout = base.clone();
+        over_timeout.timeout_ms = Some(MAX_EXEC_TIMEOUT_MS + 1);
+        assert!(validate_exec_request(&over_timeout).is_err());
+
+        for (wait_ms, is_ok) in [
+            (Some(0), false),
+            (Some(1), true),
+            (Some(MAX_AGENT_WAIT_MS), true),
+            (Some(MAX_AGENT_WAIT_MS + 1), false),
+        ] {
+            let waiting = ExecRequest {
+                wait_ms,
+                ..base.clone()
+            };
+            assert_eq!(
+                validate_exec_request(&waiting).is_ok(),
+                is_ok,
+                "{wait_ms:?}"
+            );
+        }
+        let desktop = ExecRequest {
+            desktop: true,
+            ..base.clone()
+        };
+        assert!(validate_exec_request(&desktop).is_ok());
+        let both = ExecRequest {
+            admin: true,
+            ..desktop
+        };
+        let err = validate_exec_request(&both).unwrap_err().to_string();
+        assert!(err.contains("desktop and admin"), "{err}");
+
+        let mut max_timeout = base.clone();
+        max_timeout.timeout_ms = Some(MAX_EXEC_TIMEOUT_MS);
+        assert!(validate_exec_request(&max_timeout).is_ok());
+
+        // Oversized payload
+        let mut oversized = base.clone();
+        oversized.args = vec!["x".repeat(MAX_EXEC_PAYLOAD_BYTES + 1)];
+        assert!(validate_exec_request(&oversized).is_err());
+
+        let mut oversized_env = base.clone();
+        oversized_env.env = BTreeMap::from([("BIG".into(), "y".repeat(MAX_EXEC_PAYLOAD_BYTES))]);
+        let err = validate_exec_request(&oversized_env)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("yyyy"), "leaked env in size error: {err}");
+
+        // JSON escaping expands '"' to '\"', pushing v1/v2 OPEN wire JSON over 65,536 bytes
+        // even when raw byte count and bare ExecRequest JSON are <= 65,536.
+        let quote_heavy = ExecRequest {
+            command: "x".into(),
+            args: vec!["\"".repeat(32_745)],
+            cwd: None,
+            env: BTreeMap::new(),
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        assert!(serde_json::to_vec(&quote_heavy).unwrap().len() <= MAX_EXEC_PAYLOAD_BYTES);
+        assert!(validate_exec_request(&quote_heavy).is_err());
+
+        // Escaped env values that push wire JSON over 65,536 must fail without leaking secrets.
+        let quote_secret = format!("secret-prefix-{}", "\"".repeat(32_740));
+        let quote_env = ExecRequest {
+            command: "x".into(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::from([("SECRET".into(), quote_secret)]),
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        let err = validate_exec_request(&quote_env).unwrap_err().to_string();
+        assert!(
+            !err.contains("secret-prefix"),
+            "leaked env secret in wire-size error: {err}"
+        );
+    }
+
+    #[test]
+    fn exec_wire_shapes_and_exact_payload_boundaries() {
+        let env_full = BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]);
+        let args_full = vec!["--fast".to_owned(), "a b".to_owned()];
+
+        let v2_full = WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "build.exe",
+                args: &args_full,
+            },
+            cwd: Some(r"C:\work"),
+            env: &env_full,
+            admin: true,
+            desktop: false,
+            timeout_ms: Some(10_000),
+        };
+        assert_eq!(
+            serde_json::to_string(&v2_full).unwrap(),
+            r#"{"op":"exec","argv":["build.exe","--fast","a b"],"cwd":"C:\\work","env":{"FOO":"bar"},"admin":true,"timeout_ms":10000}"#
+        );
+
+        let empty_env = BTreeMap::new();
+        let v2_bare = WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "build.exe",
+                args: &[],
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&v2_bare).unwrap(),
+            r#"{"op":"exec","argv":["build.exe"],"admin":false}"#
+        );
+
+        let v1_full = WireExecV1 {
+            kind: "exec",
+            command: "build.exe",
+            args: &args_full,
+            cwd: Some(r"C:\work"),
+            env: EnvPairs(&env_full),
+            admin: true,
+            desktop: false,
+            timeout_ms: Some(10_000),
+        };
+        assert_eq!(
+            serde_json::to_string(&v1_full).unwrap(),
+            r#"{"kind":"exec","command":"build.exe","args":["--fast","a b"],"cwd":"C:\\work","env":[["FOO","bar"]],"admin":true,"timeout_ms":10000}"#
+        );
+
+        let v1_bare = WireExecV1 {
+            kind: "exec",
+            command: "build.exe",
+            args: &[],
+            cwd: None,
+            env: EnvPairs(&empty_env),
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&v1_bare).unwrap(),
+            r#"{"kind":"exec","command":"build.exe","args":[],"cwd":null,"env":[],"admin":false,"timeout_ms":null}"#
+        );
+
+        // Exact 65,536 / 65,537 byte boundary for v2 OpenRequestV2::Exec.
+        let v2_base_len = serde_json::to_vec(&WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "x",
+                args: &[String::new()],
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
+        })
+        .unwrap()
+        .len();
+        let v2_fits = MAX_EXEC_PAYLOAD_BYTES - v2_base_len;
+        let v2_exact_arg = vec!["a".repeat(v2_fits)];
+        let v2_exact = WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "x",
+                args: &v2_exact_arg,
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
+        };
+        assert_eq!(
+            serde_json::to_vec(&v2_exact).unwrap().len(),
+            MAX_EXEC_PAYLOAD_BYTES
+        );
+        assert!(check_serialized_size(&v2_exact, MAX_EXEC_PAYLOAD_BYTES).is_ok());
+
+        let v2_over_arg = vec!["a".repeat(v2_fits + 1)];
+        let v2_over = WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "x",
+                args: &v2_over_arg,
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
+        };
+        assert_eq!(
+            serde_json::to_vec(&v2_over).unwrap().len(),
+            MAX_EXEC_PAYLOAD_BYTES + 1
+        );
+        assert!(check_serialized_size(&v2_over, MAX_EXEC_PAYLOAD_BYTES).is_err());
+
+        // Exact 65,536 / 65,537 byte boundary through validate_exec_request (enforcing both v1 & v2).
+        let v1_base_len = serde_json::to_vec(&WireExecV1 {
+            kind: "exec",
+            command: "x",
+            args: &[String::new()],
+            cwd: None,
+            env: EnvPairs(&empty_env),
+            admin: false,
+            desktop: false,
+            timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
+        })
+        .unwrap()
+        .len();
+        let v1_fits = MAX_EXEC_PAYLOAD_BYTES - v1_base_len;
+        let req_at_limit = ExecRequest {
+            command: "x".into(),
+            args: vec!["a".repeat(v1_fits)],
+            cwd: None,
+            env: BTreeMap::new(),
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        assert!(validate_exec_request(&req_at_limit).is_ok());
+
+        let req_over_limit = ExecRequest {
+            command: "x".into(),
+            args: vec!["a".repeat(v1_fits + 1)],
+            cwd: None,
+            env: BTreeMap::new(),
+            admin: false,
+            desktop: false,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        assert!(validate_exec_request(&req_over_limit).is_err());
+    }
+
+    #[test]
+    fn validates_cp_request_paths_and_bounds() {
+        let base = CpRequest {
+            direction: CpDirection::Upload,
+            folder: "in".into(),
+            host_path: "sub/file.txt".into(),
+            guest_path: "/tmp/file.txt".into(),
+            timeout_ms: Some(30_000),
+            wait_ms: None,
+        };
+        assert!(validate_cp_request(&base).is_ok());
+
+        let mut dotfile = base.clone();
+        dotfile.host_path = "sub/.hidden/a..b.txt".into();
+        assert!(validate_cp_request(&dotfile).is_ok());
+
+        for bad_host in [
+            "",
+            "/",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a/..",
+            "a\\b",
+            "C:foo",
+            "c:/foo",
+            "a\0b",
+        ] {
+            let mut req = base.clone();
+            req.host_path = bad_host.into();
+            assert!(
+                validate_cp_request(&req).is_err(),
+                "expected error for host_path {bad_host:?}"
+            );
+        }
+
+        let mut long_host = base.clone();
+        long_host.host_path = "a".repeat(MAX_PATH_BYTES + 1);
+        assert!(validate_cp_request(&long_host).is_err());
+
+        let mut bad_folder = base.clone();
+        bad_folder.folder = "-bad".into();
+        assert!(validate_cp_request(&bad_folder).is_err());
+
+        for bad_guest in ["", "a\0b"] {
+            let mut req = base.clone();
+            req.guest_path = bad_guest.into();
+            assert!(validate_cp_request(&req).is_err());
+        }
+        let mut long_guest = base.clone();
+        long_guest.guest_path = "g".repeat(MAX_PATH_BYTES + 1);
+        assert!(validate_cp_request(&long_guest).is_err());
+
+        let mut bad_timeout = base.clone();
+        bad_timeout.timeout_ms = Some(0);
+        assert!(validate_cp_request(&bad_timeout).is_err());
+        bad_timeout.timeout_ms = Some(MAX_EXEC_TIMEOUT_MS + 1);
+        assert!(validate_cp_request(&bad_timeout).is_err());
     }
 }

@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::exec::McpFolderSummary;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilitiesResponse {
     pub version: String,
@@ -67,6 +69,8 @@ pub struct Target {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<DisplayInfo>,
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_folders: Vec<McpFolderSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_share: Option<GpuShareSummary>,
 }

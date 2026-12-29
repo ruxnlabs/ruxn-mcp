@@ -583,12 +583,16 @@ fn pipe_machine_to_entry(m: PipeMachine) -> GuesthouseTargetEntry {
             "resize".into(),
             "clipboard".into(),
         ],
+        mcp_folders: Vec::new(),
         gpu_share: None,
     };
     GuesthouseTargetEntry {
         target,
         endpoint,
         allow_mcp: m.allow_mcp,
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
         supports_local_screen: true,
     }
 }

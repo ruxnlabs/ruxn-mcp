@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruxn_api::{
-    CapabilitiesResponse, ClipboardRequest, CreateSnapshotRequest, CreateTargetRequest,
-    GpuShareResponse, ImageFormat, InputAction, InputRequest, InputResponse, PowerAction,
-    PowerResponse, ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo,
-    StepRequest, StreamMode, StreamTokenRequest, StreamTokenResponse, Target, TargetKind,
-    TargetState,
+    CapabilitiesResponse, ClipboardRequest, CpDirection, CpRequest, CpResponse,
+    CreateSnapshotRequest, CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse,
+    ImageFormat, InputAction, InputRequest, InputResponse, PowerAction, PowerResponse,
+    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
+    StreamMode, StreamTokenRequest, StreamTokenResponse, Target, TargetKind, TargetState,
 };
 use ruxn_backend::{Backend, BackendError, BackendResult, Pairing, ProviderStatus};
 use ruxn_mcp::mcp::McpServer;
@@ -15,6 +15,8 @@ use serde_json::Value;
 #[derive(Default)]
 struct StubBackend {
     typed: std::sync::Mutex<Vec<InputAction>>,
+    exec_calls: std::sync::Mutex<Vec<(String, ExecRequest)>>,
+    cp_calls: std::sync::Mutex<Vec<(String, CpRequest)>>,
     /// A program that stands in for `guesthouse-vm mcp-pair`.
     pairs_with: Option<std::path::PathBuf>,
 }
@@ -37,6 +39,7 @@ impl Backend for StubBackend {
             os: Some("macos".into()),
             display: None,
             capabilities: vec!["observe".into(), "input".into()],
+            mcp_folders: vec![],
             gpu_share: None,
         }])
     }
@@ -139,6 +142,42 @@ impl Backend for StubBackend {
         })
     }
 
+    async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+        self.exec_calls
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), req.clone()));
+        if id == "leak-err" {
+            let secret = req.env.values().next().cloned().unwrap_or_default();
+            return Err(BackendError::Provider(format!("boom {secret}")));
+        }
+        Ok(ExecResponse {
+            exit_code: Some(0),
+            error: None,
+            duration_ms: 5,
+            stdout: format!("cmd={}", req.command),
+            stderr: String::new(),
+            truncated: false,
+            message: None,
+            killed_children: false,
+        })
+    }
+
+    async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+        self.cp_calls
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), req.clone()));
+        Ok(CpResponse {
+            bytes: match req.direction {
+                CpDirection::Upload => 123,
+                CpDirection::Download => 456,
+            },
+            error: None,
+            message: None,
+        })
+    }
+
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
         Pairing::open(self.pairs_with.as_deref(), id, seconds).await
     }
@@ -157,7 +196,8 @@ impl Backend for StubBackend {
 
 #[tokio::test]
 async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
-    let server = McpServer::new(Arc::new(StubBackend::default()));
+    let backend = Arc::new(StubBackend::default());
+    let server = McpServer::new(backend.clone());
 
     let init = server
         .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
@@ -175,7 +215,7 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 14);
     for expected in [
         "list_targets",
         "create_throwaway",
@@ -187,11 +227,34 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         "clipboard",
         "human_takeover",
         "gpu_share",
+        "exec",
+        "cp",
         "secure_input",
         "pair_device",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
+
+    let exec_desc = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "exec")
+        .and_then(|t| t["description"].as_str())
+        .unwrap();
+    assert!(exec_desc.contains("600000 ms"), "{exec_desc}");
+    assert!(!exec_desc.contains("60000 ms"), "{exec_desc}");
+    assert!(exec_desc.contains("shorter timeout_ms"), "{exec_desc}");
+
+    let cp_desc = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "cp")
+        .and_then(|t| t["description"].as_str())
+        .unwrap();
+    assert!(cp_desc.contains("120000 ms"), "{cp_desc}");
+    assert!(cp_desc.contains("600000 ms"), "{cp_desc}");
 
     let shot = server
         .handle_line(
@@ -223,6 +286,82 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
     let tok_text = takeover["result"]["content"][0]["text"].as_str().unwrap();
     assert!(tok_text.contains("remoteman://pair?v=0"));
     assert_eq!(StreamMode::Control, StreamMode::Control);
+
+    // exec with target_id
+    let exec_res = call_tool(
+        &server,
+        "exec",
+        serde_json::json!({"target_id": "mini", "command": "/bin/uname", "args": ["-a"]}),
+    )
+    .await;
+    assert_eq!(exec_res["exit_code"], 0);
+    assert_eq!(exec_res["stdout"], "cmd=/bin/uname");
+
+    // exec with vm alias
+    let exec_alias = call_tool(
+        &server,
+        "exec",
+        serde_json::json!({"vm": "alias-vm", "command": "/bin/id", "admin": true}),
+    )
+    .await;
+    assert_eq!(exec_alias["stdout"], "cmd=/bin/id");
+
+    // exec error never leaks env values
+    let leak_line = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {
+                "target_id": "leak-err",
+                "command": "/bin/true",
+                "env": {"SECRET": "mcp-secret-999"}
+            }
+        }
+    });
+    let leak_resp = server.handle_line(&leak_line.to_string()).await.unwrap();
+    assert_eq!(leak_resp["result"]["isError"], true);
+    let err_txt = leak_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!err_txt.contains("mcp-secret-999"), "{err_txt}");
+    assert!(err_txt.contains("<redacted>"), "{err_txt}");
+
+    // cp with target_id and with vm alias
+    let cp_up = call_tool(
+        &server,
+        "cp",
+        serde_json::json!({
+            "target_id": "mini",
+            "direction": "upload",
+            "folder": "in",
+            "host_path": "a.txt",
+            "guest_path": "/tmp/a.txt"
+        }),
+    )
+    .await;
+    assert_eq!(cp_up["bytes"], 123);
+
+    let cp_down = call_tool(
+        &server,
+        "cp",
+        serde_json::json!({
+            "vm": "alias-vm",
+            "direction": "download",
+            "folder": "out",
+            "host_path": "b.txt",
+            "guest_path": "/tmp/b.txt"
+        }),
+    )
+    .await;
+    assert_eq!(cp_down["bytes"], 456);
+
+    let exec_calls = backend.exec_calls.lock().unwrap();
+    assert_eq!(exec_calls[0].0, "mini");
+    assert_eq!(exec_calls[1].0, "alias-vm");
+    assert!(exec_calls[1].1.admin);
+    let cp_calls = backend.cp_calls.lock().unwrap();
+    assert_eq!(cp_calls[0].0, "mini");
+    assert_eq!(cp_calls[1].0, "alias-vm");
 }
 
 async fn http(port: u16, host: &str, request: &str) -> String {
@@ -522,4 +661,1339 @@ async fn shutdown_closes_open_windows_pairing_and_empty_fingerprint_cannot_be_ac
         pipe.seen.lock().await.iter().any(|s| s == "pair_close"),
         "shutdown must close open pairings"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_cancellation_interrupts_inflight_exec_and_unblocks_ping() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use ruxn_backend::LocalBackend;
+    use ruxn_backend::providers::guesthouse::GuesthouseProvider;
+    use ruxn_backend::providers::remoteman::RemotemanProvider;
+    use ruxn_mcp::mcp::run_stdio_io;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ruxn-mcp-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let started_file = dir.join("started");
+    let eof_file = dir.join("eof");
+    let mock_bin = dir.join("guesthouse-vm");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  list)
+    if [ "$2" = "--json" ]; then
+      printf '%s\n' '[{{"id":"work","name":"Work","os":"linux","running":true,"allow_mcp":true,"allow_mcp_exec":true,"allow_mcp_admin":false,"mcp_folders":[],"remote_view":null}}]'
+    fi
+    ;;
+  mcp-agent)
+    IFS= read -r _req
+    printf '%s\n' "started" > "{started}"
+    (
+      sleep 1.5 </dev/null >/dev/null 2>&1 &
+      spid=$!
+      trap 'kill "$spid" 2>/dev/null; exit 0' TERM
+      wait "$spid"
+      kill -TERM $$ 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    timer_pid=$!
+    cat >/dev/null
+    kill "$timer_pid" 2>/dev/null || true
+    printf '%s\n' "eof" > "{eof}"
+    exit 0
+    ;;
+esac
+"#,
+        started = started_file.display(),
+        eof = eof_file.display(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(LocalBackend::with_providers(
+        GuesthouseProvider::with_paths(Some(mock_bin), None),
+        RemotemanProvider::with_paths(dir.join("rm"), dir.join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    ));
+    let server = McpServer::new(backend);
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    let exec_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {
+                "target_id": "work",
+                "command": "/bin/sleep",
+                "args": ["1.5"],
+                "timeout_ms": 5000
+            }
+        }
+    });
+    client_in
+        .write_all(format!("{exec_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    // Wait until the mock mcp-agent subprocess has actually started, then let it run ~150 ms.
+    let wait_start = Instant::now();
+    while !started_file.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "mock mcp-agent never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Send notifications/cancelled for request 10 followed immediately by ping (id 11).
+    let cancel_start = Instant::now();
+    let cancel_notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 10, "reason": "user cancelled" }
+    });
+    let ping_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "ping",
+        "params": {}
+    });
+    client_in
+        .write_all(format!("{cancel_notif}\n{ping_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    // 1. ping responds promptly (< 300 ms, NOT blocked behind the 1.5 s exec).
+    let line = tokio::time::timeout(Duration::from_millis(300), out_lines.next_line())
+        .await
+        .expect("ping timed out waiting behind exec")
+        .unwrap()
+        .expect("stdout closed before ping response");
+    let ping_elapsed = cancel_start.elapsed();
+    let ping_val: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        ping_val["id"], 11,
+        "unexpected response before ping: {line}"
+    );
+    assert_eq!(ping_val["result"], serde_json::json!({}));
+    assert!(
+        ping_elapsed < Duration::from_millis(300),
+        "ping took too long: {ping_elapsed:?}"
+    );
+
+    // 2. Mock child observes stdin EOF and exits promptly (well under 1.5 s).
+    while !eof_file.exists() {
+        assert!(
+            cancel_start.elapsed() < Duration::from_millis(800),
+            "mock child did not observe stdin EOF promptly ({:?})",
+            cancel_start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&eof_file).unwrap().trim(), "eof");
+
+    // 3. Close stdin, wait for server shutdown, and assert NO response for cancelled id 10.
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+
+    let mut extra_lines = Vec::new();
+    while let Some(extra) = out_lines.next_line().await.unwrap() {
+        extra_lines.push(extra);
+    }
+    assert!(
+        extra_lines.is_empty(),
+        "cancelled exec must not produce any response, got: {extra_lines:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_rejects_duplicate_inflight_request_id_without_disturbing_first() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use ruxn_backend::LocalBackend;
+    use ruxn_backend::providers::guesthouse::GuesthouseProvider;
+    use ruxn_backend::providers::remoteman::RemotemanProvider;
+    use ruxn_mcp::mcp::run_stdio_io;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ruxn-mcp-dup-id-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let started_file = dir.join("started");
+    let release_file = dir.join("release");
+    let done_file = dir.join("done");
+    let eof_file = dir.join("early_eof");
+    let mock_bin = dir.join("guesthouse-vm");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  list)
+    if [ "$2" = "--json" ]; then
+      printf '%s\n' '[{{"id":"work","name":"Work","os":"linux","running":true,"allow_mcp":true,"allow_mcp_exec":true,"allow_mcp_admin":false,"mcp_folders":[],"remote_view":null}}]'
+    fi
+    ;;
+  mcp-agent)
+    IFS= read -r _req
+    printf 'started\n' > "{started}"
+    (
+      cat >/dev/null
+      if [ ! -f "{done}" ]; then
+        printf 'early-eof\n' > "{eof}"
+      fi
+    ) </dev/stdin >/dev/null 2>&1 &
+    watcher=$!
+    i=0
+    while [ ! -f "{release}" ] && [ "$i" -lt 250 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    printf 'done\n' > "{done}"
+    kill "$watcher" 2>/dev/null || true
+    printf '%s\n' '{{"ok":true,"result":{{"exit_code":0,"error":null,"duration_ms":50,"stdout":"first-ok","stderr":"","truncated":false}}}}'
+    ;;
+esac
+"#,
+        started = started_file.display(),
+        release = release_file.display(),
+        done = done_file.display(),
+        eof = eof_file.display(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(LocalBackend::with_providers(
+        GuesthouseProvider::with_paths(Some(mock_bin), None),
+        RemotemanProvider::with_paths(dir.join("rm"), dir.join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    ));
+    let server = McpServer::new(backend);
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    let first_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {
+                "target_id": "work",
+                "command": "/bin/sleep",
+                "args": ["1"],
+                "timeout_ms": 5000
+            }
+        }
+    });
+    client_in
+        .write_all(format!("{first_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let wait_start = Instant::now();
+    while !started_file.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "first mcp-agent never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Send a second tools/call with the same in-flight id: 42.
+    let dup_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "list_targets",
+            "arguments": {}
+        }
+    });
+    client_in
+        .write_all(format!("{dup_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    // Duplicate immediately returns JSON-RPC error -32600.
+    let dup_line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .expect("timed out waiting for duplicate-id error")
+        .unwrap()
+        .expect("stdout closed before duplicate-id error");
+    let dup_val: Value = serde_json::from_str(&dup_line).unwrap();
+    assert_eq!(dup_val["id"], 42);
+    assert_eq!(dup_val["error"]["code"], -32600, "{dup_val}");
+
+    // Ensure the first call did not receive early stdin EOF while still running.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !eof_file.exists(),
+        "duplicate id disturbed the running call and closed its stdin"
+    );
+
+    // Let the first call complete normally.
+    std::fs::write(&release_file, "go\n").unwrap();
+    let first_line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+        .await
+        .expect("timed out waiting for first call completion")
+        .unwrap()
+        .expect("stdout closed before first call response");
+    let first_val: Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(first_val["id"], 42);
+    assert_eq!(first_val["result"]["isError"], false, "{first_val}");
+    let body: Value =
+        serde_json::from_str(first_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["stdout"], "first-ok");
+    assert!(
+        !eof_file.exists(),
+        "first call observed early stdin EOF before completion"
+    );
+
+    // Once id 42 has completed, reusing id 42 succeeds cleanly.
+    client_in
+        .write_all(format!("{dup_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    let reused_line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .expect("timed out waiting for reused id 42 response")
+        .unwrap()
+        .expect("stdout closed before reused id 42 response");
+    let reused_val: Value = serde_json::from_str(&reused_line).unwrap();
+    assert_eq!(reused_val["id"], 42);
+    assert_eq!(reused_val["result"]["isError"], false, "{reused_val}");
+
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stdio_drains_pending_tools_call_before_shutdown_on_stdin_eof() {
+    use ruxn_mcp::mcp::run_stdio_io;
+    use std::time::Duration;
+
+    struct DelayedBackend(StubBackend);
+
+    #[async_trait]
+    impl Backend for DelayedBackend {
+        async fn capabilities(&self) -> BackendResult<CapabilitiesResponse> {
+            self.0.capabilities().await
+        }
+        async fn list_targets(&self) -> BackendResult<Vec<Target>> {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.0.list_targets().await
+        }
+        async fn create_target(&self, req: CreateTargetRequest) -> BackendResult<Target> {
+            self.0.create_target(req).await
+        }
+        async fn power_target(
+            &self,
+            id: &str,
+            action: PowerAction,
+        ) -> BackendResult<PowerResponse> {
+            self.0.power_target(id, action).await
+        }
+        async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
+            self.0.list_snapshots(id).await
+        }
+        async fn create_snapshot(
+            &self,
+            id: &str,
+            req: CreateSnapshotRequest,
+        ) -> BackendResult<SnapshotInfo> {
+            self.0.create_snapshot(id, req).await
+        }
+        async fn restore_snapshot(&self, id: &str, snapshot: &str) -> BackendResult<()> {
+            self.0.restore_snapshot(id, snapshot).await
+        }
+        async fn delete_target(&self, id: &str) -> BackendResult<()> {
+            self.0.delete_target(id).await
+        }
+        async fn screenshot(
+            &self,
+            id: &str,
+            params: ScreenshotParams,
+        ) -> BackendResult<ScreenshotData> {
+            self.0.screenshot(id, params).await
+        }
+        async fn input(&self, id: &str, req: InputRequest) -> BackendResult<InputResponse> {
+            self.0.input(id, req).await
+        }
+        async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData> {
+            self.0.step(id, req).await
+        }
+        async fn resize(&self, id: &str, req: ResizeRequest) -> BackendResult<ResizeResponse> {
+            self.0.resize(id, req).await
+        }
+        async fn clipboard(&self, id: &str, req: ClipboardRequest) -> BackendResult<()> {
+            self.0.clipboard(id, req).await
+        }
+        async fn stream_token(
+            &self,
+            id: &str,
+            req: StreamTokenRequest,
+        ) -> BackendResult<StreamTokenResponse> {
+            self.0.stream_token(id, req).await
+        }
+        async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
+            self.0.gpu_share().await
+        }
+        async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+            self.0.exec_target(id, req).await
+        }
+        async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+            self.0.cp_target(id, req).await
+        }
+        async fn status_summary(&self) -> ProviderStatus {
+            self.0.status_summary().await
+        }
+    }
+
+    let server = McpServer::new(Arc::new(DelayedBackend(StubBackend::default())));
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"list_targets\",\"arguments\":{}}}\n";
+    let (server_stdout, mut client_out) = tokio::io::duplex(64 * 1024);
+
+    let reader = std::io::Cursor::new(&input[..]);
+    run_stdio_io(server, reader, server_stdout).await.unwrap();
+
+    use tokio::io::AsyncReadExt;
+    let mut output = String::new();
+    client_out.read_to_string(&mut output).await.unwrap();
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one response line, got: {output:?}"
+    );
+    let resp: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(resp["id"], 7);
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["targets"][0]["id"], "mini");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_rejects_duplicate_inflight_id_across_all_methods_without_disturbing_exec() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    use ruxn_backend::LocalBackend;
+    use ruxn_backend::providers::guesthouse::GuesthouseProvider;
+    use ruxn_backend::providers::remoteman::RemotemanProvider;
+    use ruxn_mcp::mcp::run_stdio_io;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ruxn-mcp-dup-all-methods-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let started_file = dir.join("started");
+    let release_file = dir.join("release");
+    let done_file = dir.join("done");
+    let eof_file = dir.join("early_eof");
+    let mock_bin = dir.join("guesthouse-vm");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  list)
+    if [ "$2" = "--json" ]; then
+      printf '%s\n' '[{{"id":"work","name":"Work","os":"linux","running":true,"allow_mcp":true,"allow_mcp_exec":true,"allow_mcp_admin":false,"mcp_folders":[],"remote_view":null}}]'
+    fi
+    ;;
+  mcp-agent)
+    IFS= read -r _req
+    printf 'started\n' > "{started}"
+    (
+      cat >/dev/null
+      if [ ! -f "{done}" ]; then
+        printf 'early-eof\n' > "{eof}"
+      fi
+    ) </dev/stdin >/dev/null 2>&1 &
+    watcher=$!
+    i=0
+    while [ ! -f "{release}" ] && [ "$i" -lt 250 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    printf 'done\n' > "{done}"
+    kill "$watcher" 2>/dev/null || true
+    printf '%s\n' '{{"ok":true,"result":{{"exit_code":0,"error":null,"duration_ms":50,"stdout":"exec-42-ok","stderr":"","truncated":false}}}}'
+    ;;
+esac
+"#,
+        started = started_file.display(),
+        release = release_file.display(),
+        done = done_file.display(),
+        eof = eof_file.display(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(LocalBackend::with_providers(
+        GuesthouseProvider::with_paths(Some(mock_bin), None),
+        RemotemanProvider::with_paths(dir.join("rm"), dir.join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    ));
+    let server = McpServer::new(backend);
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    let exec_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {
+                "target_id": "work",
+                "command": "/bin/sleep",
+                "args": ["1"],
+                "timeout_ms": 5000
+            }
+        }
+    });
+    client_in
+        .write_all(format!("{exec_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let wait_start = Instant::now();
+    while !started_file.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "mock mcp-agent never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While exec (id: 42) is active, ping, initialize, tools/list, and unknown methods with id: 42
+    // must all be rejected immediately with -32600 without disturbing exec.
+    for method in ["ping", "initialize", "tools/list", "unknown/method"] {
+        let dup_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": method,
+            "params": {}
+        });
+        client_in
+            .write_all(format!("{dup_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for duplicate error on {method}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("stdout closed before duplicate error on {method}"));
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["id"], 42, "method {method}: {val}");
+        assert_eq!(val["error"]["code"], -32600, "method {method}: {val}");
+    }
+
+    // ping with a fresh id (43) succeeds immediately while exec (42) is still running.
+    let ping_43 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "ping",
+        "params": {}
+    });
+    let ping_start = Instant::now();
+    client_in
+        .write_all(format!("{ping_43}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let ping_line = tokio::time::timeout(Duration::from_millis(500), out_lines.next_line())
+        .await
+        .expect("ping id 43 timed out while exec id 42 was active")
+        .unwrap()
+        .expect("stdout closed before ping id 43 response");
+    let ping_val: Value = serde_json::from_str(&ping_line).unwrap();
+    assert_eq!(ping_val["id"], 43, "{ping_val}");
+    assert_eq!(ping_val["result"], serde_json::json!({}), "{ping_val}");
+    assert!(
+        ping_start.elapsed() < Duration::from_millis(500),
+        "ping id 43 took too long: {:?}",
+        ping_start.elapsed()
+    );
+
+    // Original exec (id: 42) must still be undisturbed.
+    assert!(
+        !eof_file.exists(),
+        "duplicate id checks disturbed active exec and closed its stdin"
+    );
+
+    // Release active exec and verify it completes normally.
+    std::fs::write(&release_file, "go\n").unwrap();
+    let exec_line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+        .await
+        .expect("timed out waiting for exec id 42 completion")
+        .unwrap()
+        .expect("stdout closed before exec id 42 response");
+    let exec_val: Value = serde_json::from_str(&exec_line).unwrap();
+    assert_eq!(exec_val["id"], 42, "{exec_val}");
+    assert_eq!(exec_val["result"]["isError"], false, "{exec_val}");
+    let body: Value =
+        serde_json::from_str(exec_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["stdout"], "exec-42-ok");
+    assert!(
+        !eof_file.exists(),
+        "exec id 42 observed early stdin EOF before completion"
+    );
+
+    // Once exec id 42 has completed, ping with id 42 succeeds cleanly.
+    let ping_42 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "ping",
+        "params": {}
+    });
+    client_in
+        .write_all(format!("{ping_42}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    let reused_line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .expect("timed out waiting for reused id 42 ping")
+        .unwrap()
+        .expect("stdout closed before reused id 42 ping");
+    let reused_val: Value = serde_json::from_str(&reused_line).unwrap();
+    assert_eq!(reused_val["id"], 42, "{reused_val}");
+    assert_eq!(reused_val["result"], serde_json::json!({}), "{reused_val}");
+
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn handle_line_rejects_duplicate_inflight_id_across_all_methods() {
+    use tokio::sync::Notify;
+
+    struct BlockingExecBackend {
+        inner: StubBackend,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Backend for BlockingExecBackend {
+        async fn capabilities(&self) -> BackendResult<CapabilitiesResponse> {
+            self.inner.capabilities().await
+        }
+        async fn list_targets(&self) -> BackendResult<Vec<Target>> {
+            self.inner.list_targets().await
+        }
+        async fn create_target(&self, req: CreateTargetRequest) -> BackendResult<Target> {
+            self.inner.create_target(req).await
+        }
+        async fn power_target(
+            &self,
+            id: &str,
+            action: PowerAction,
+        ) -> BackendResult<PowerResponse> {
+            self.inner.power_target(id, action).await
+        }
+        async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
+            self.inner.list_snapshots(id).await
+        }
+        async fn create_snapshot(
+            &self,
+            id: &str,
+            req: CreateSnapshotRequest,
+        ) -> BackendResult<SnapshotInfo> {
+            self.inner.create_snapshot(id, req).await
+        }
+        async fn restore_snapshot(&self, id: &str, snapshot: &str) -> BackendResult<()> {
+            self.inner.restore_snapshot(id, snapshot).await
+        }
+        async fn delete_target(&self, id: &str) -> BackendResult<()> {
+            self.inner.delete_target(id).await
+        }
+        async fn screenshot(
+            &self,
+            id: &str,
+            params: ScreenshotParams,
+        ) -> BackendResult<ScreenshotData> {
+            self.inner.screenshot(id, params).await
+        }
+        async fn input(&self, id: &str, req: InputRequest) -> BackendResult<InputResponse> {
+            self.inner.input(id, req).await
+        }
+        async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData> {
+            self.inner.step(id, req).await
+        }
+        async fn resize(&self, id: &str, req: ResizeRequest) -> BackendResult<ResizeResponse> {
+            self.inner.resize(id, req).await
+        }
+        async fn clipboard(&self, id: &str, req: ClipboardRequest) -> BackendResult<()> {
+            self.inner.clipboard(id, req).await
+        }
+        async fn stream_token(
+            &self,
+            id: &str,
+            req: StreamTokenRequest,
+        ) -> BackendResult<StreamTokenResponse> {
+            self.inner.stream_token(id, req).await
+        }
+        async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
+            self.inner.gpu_share().await
+        }
+        async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.inner.exec_target(id, req).await
+        }
+        async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+            self.inner.cp_target(id, req).await
+        }
+        async fn status_summary(&self) -> ProviderStatus {
+            self.inner.status_summary().await
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = McpServer::new(Arc::new(BlockingExecBackend {
+        inner: StubBackend::default(),
+        started: started.clone(),
+        release: release.clone(),
+    }));
+
+    let started_wait = started.notified();
+    let srv_exec = server.clone();
+    let exec_task = tokio::spawn(async move {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "exec",
+                "arguments": {
+                    "target_id": "mini",
+                    "command": "/bin/true"
+                }
+            }
+        });
+        srv_exec.handle_line(&req.to_string()).await
+    });
+    started_wait.await;
+
+    for req in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "ping", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "initialize", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "tools/list", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "unknown/method", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {}}),
+    ] {
+        let resp = server.handle_line(&req.to_string()).await.unwrap();
+        assert_eq!(resp["id"], 42, "{resp}");
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    }
+
+    let ping_43 = server
+        .handle_line(r#"{"jsonrpc":"2.0","id":43,"method":"ping","params":{}}"#)
+        .await
+        .unwrap();
+    assert_eq!(ping_43["id"], 43, "{ping_43}");
+    assert_eq!(ping_43["result"], serde_json::json!({}), "{ping_43}");
+
+    release.notify_one();
+    let exec_resp = exec_task.await.unwrap().unwrap();
+    assert_eq!(exec_resp["id"], 42, "{exec_resp}");
+    assert_eq!(exec_resp["result"]["isError"], false, "{exec_resp}");
+
+    let ping_42 = server
+        .handle_line(r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":{}}"#)
+        .await
+        .unwrap();
+    assert_eq!(ping_42["id"], 42, "{ping_42}");
+    assert_eq!(ping_42["result"], serde_json::json!({}), "{ping_42}");
+}
+
+struct ControlledAgentBackend {
+    inner: StubBackend,
+    exec_started: Arc<tokio::sync::Notify>,
+    exec_release: Arc<tokio::sync::Notify>,
+    cp_started: Arc<tokio::sync::Notify>,
+    cp_release: Arc<tokio::sync::Notify>,
+    list_delay: std::time::Duration,
+}
+
+impl ControlledAgentBackend {
+    fn new(list_delay: std::time::Duration) -> Self {
+        Self {
+            inner: StubBackend::default(),
+            exec_started: Arc::new(tokio::sync::Notify::new()),
+            exec_release: Arc::new(tokio::sync::Notify::new()),
+            cp_started: Arc::new(tokio::sync::Notify::new()),
+            cp_release: Arc::new(tokio::sync::Notify::new()),
+            list_delay,
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for ControlledAgentBackend {
+    async fn capabilities(&self) -> BackendResult<CapabilitiesResponse> {
+        self.inner.capabilities().await
+    }
+    async fn list_targets(&self) -> BackendResult<Vec<Target>> {
+        if !self.list_delay.is_zero() {
+            tokio::time::sleep(self.list_delay).await;
+        }
+        self.inner.list_targets().await
+    }
+    async fn create_target(&self, req: CreateTargetRequest) -> BackendResult<Target> {
+        self.inner.create_target(req).await
+    }
+    async fn power_target(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
+        self.inner.power_target(id, action).await
+    }
+    async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
+        self.inner.list_snapshots(id).await
+    }
+    async fn create_snapshot(
+        &self,
+        id: &str,
+        req: CreateSnapshotRequest,
+    ) -> BackendResult<SnapshotInfo> {
+        self.inner.create_snapshot(id, req).await
+    }
+    async fn restore_snapshot(&self, id: &str, snapshot: &str) -> BackendResult<()> {
+        self.inner.restore_snapshot(id, snapshot).await
+    }
+    async fn delete_target(&self, id: &str) -> BackendResult<()> {
+        self.inner.delete_target(id).await
+    }
+    async fn screenshot(
+        &self,
+        id: &str,
+        params: ScreenshotParams,
+    ) -> BackendResult<ScreenshotData> {
+        self.inner.screenshot(id, params).await
+    }
+    async fn input(&self, id: &str, req: InputRequest) -> BackendResult<InputResponse> {
+        self.inner.input(id, req).await
+    }
+    async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData> {
+        self.inner.step(id, req).await
+    }
+    async fn resize(&self, id: &str, req: ResizeRequest) -> BackendResult<ResizeResponse> {
+        self.inner.resize(id, req).await
+    }
+    async fn clipboard(&self, id: &str, req: ClipboardRequest) -> BackendResult<()> {
+        self.inner.clipboard(id, req).await
+    }
+    async fn stream_token(
+        &self,
+        id: &str,
+        req: StreamTokenRequest,
+    ) -> BackendResult<StreamTokenResponse> {
+        self.inner.stream_token(id, req).await
+    }
+    async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
+        self.inner.gpu_share().await
+    }
+    async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+        self.exec_started.notify_one();
+        self.exec_release.notified().await;
+        self.inner.exec_target(id, req).await
+    }
+    async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+        self.cp_started.notify_one();
+        self.cp_release.notified().await;
+        self.inner.cp_target(id, req).await
+    }
+    async fn status_summary(&self) -> ProviderStatus {
+        self.inner.status_summary().await
+    }
+}
+
+#[tokio::test]
+async fn stdio_emits_progress_for_exec_and_cp_with_token_and_stops_after_result() {
+    use ruxn_mcp::mcp::run_stdio_io;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let backend = Arc::new(ControlledAgentBackend::new(Duration::ZERO));
+    let server = McpServer::new(backend.clone()).with_progress_interval(Duration::from_millis(25));
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    // 1. exec with string progressToken
+    let exec_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {"target_id": "mini", "command": "/bin/sleep", "args": ["1"]},
+            "_meta": {"progressToken": "exec-tok-1"}
+        }
+    });
+    client_in
+        .write_all(format!("{exec_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let mut exec_steps = Vec::new();
+    while exec_steps.len() < 2 {
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .expect("timed out waiting for exec progress notification")
+            .unwrap()
+            .expect("stdout closed before exec progress notification");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["jsonrpc"], "2.0");
+        assert!(
+            msg.get("id").is_none(),
+            "notification must have no id: {msg}"
+        );
+        assert_eq!(msg["method"], "notifications/progress", "{msg}");
+        assert_eq!(msg["params"]["progressToken"], "exec-tok-1", "{msg}");
+        let step = msg["params"]["progress"].as_u64().unwrap();
+        exec_steps.push(step);
+    }
+    assert!(
+        exec_steps[0] > 0 && exec_steps[1] > exec_steps[0],
+        "progress must strictly increase: {exec_steps:?}"
+    );
+
+    // Finish exec and read until its final response.
+    backend.exec_release.notify_one();
+    let mut last_step = *exec_steps.last().unwrap();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .expect("timed out waiting for exec result")
+            .unwrap()
+            .expect("stdout closed before exec result");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            let step = msg["params"]["progress"].as_u64().unwrap();
+            assert!(
+                step > last_step,
+                "progress must increase: {step} <= {last_step}"
+            );
+            last_step = step;
+            continue;
+        }
+        assert_eq!(msg["id"], 100, "{msg}");
+        assert_eq!(msg["result"]["isError"], false, "{msg}");
+        break;
+    }
+
+    // Keep stdin open across several intervals, then ping: no progress may arrive after the result.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    let after_exec = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .expect("timed out waiting for ping after exec")
+        .unwrap()
+        .expect("stdout closed before ping after exec");
+    let after_exec_val: Value = serde_json::from_str(&after_exec).unwrap();
+    assert_eq!(
+        after_exec_val["id"], 101,
+        "unexpected message after exec result: {after_exec_val}"
+    );
+
+    // 2. cp with integer progressToken
+    let cp_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+            "name": "cp",
+            "arguments": {
+                "target_id": "mini",
+                "direction": "upload",
+                "folder": "in",
+                "host_path": "a.bin",
+                "guest_path": "/tmp/a.bin"
+            },
+            "_meta": {"progressToken": 77}
+        }
+    });
+    client_in
+        .write_all(format!("{cp_req}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let mut cp_steps = Vec::new();
+    while cp_steps.len() < 2 {
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .expect("timed out waiting for cp progress notification")
+            .unwrap()
+            .expect("stdout closed before cp progress notification");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["jsonrpc"], "2.0");
+        assert!(msg.get("id").is_none(), "{msg}");
+        assert_eq!(msg["method"], "notifications/progress", "{msg}");
+        assert_eq!(msg["params"]["progressToken"], 77, "{msg}");
+        cp_steps.push(msg["params"]["progress"].as_u64().unwrap());
+    }
+    assert!(
+        cp_steps[0] > 0 && cp_steps[1] > cp_steps[0],
+        "cp progress must strictly increase: {cp_steps:?}"
+    );
+
+    backend.cp_release.notify_one();
+    let mut last_cp_step = *cp_steps.last().unwrap();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .expect("timed out waiting for cp result")
+            .unwrap()
+            .expect("stdout closed before cp result");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            let step = msg["params"]["progress"].as_u64().unwrap();
+            assert!(
+                step > last_cp_step,
+                "cp progress must increase: {step} <= {last_cp_step}"
+            );
+            last_cp_step = step;
+            continue;
+        }
+        assert_eq!(msg["id"], 102, "{msg}");
+        assert_eq!(msg["result"]["isError"], false, "{msg}");
+        break;
+    }
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"ping\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    let after_cp = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .expect("timed out waiting for ping after cp")
+        .unwrap()
+        .expect("stdout closed before ping after cp");
+    let after_cp_val: Value = serde_json::from_str(&after_cp).unwrap();
+    assert_eq!(
+        after_cp_val["id"], 103,
+        "unexpected message after cp result: {after_cp_val}"
+    );
+
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+    assert!(out_lines.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stdio_emits_no_progress_without_valid_token_or_for_other_tools() {
+    use ruxn_mcp::mcp::run_stdio_io;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let backend = Arc::new(ControlledAgentBackend::new(Duration::from_millis(80)));
+    let server = McpServer::new(backend.clone()).with_progress_interval(Duration::from_millis(20));
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    // 1. exec without _meta
+    let exec_no_meta = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 200,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {"target_id": "mini", "command": "/bin/true"}
+        }
+    });
+    let started = backend.exec_started.notified();
+    client_in
+        .write_all(format!("{exec_no_meta}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    started.await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    backend.exec_release.notify_one();
+
+    let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let val: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        val["id"], 200,
+        "expected direct exec result with no progress: {val}"
+    );
+
+    // 2. cp without progressToken (invalid null token)
+    let cp_null_tok = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": {
+            "name": "cp",
+            "arguments": {
+                "target_id": "mini",
+                "direction": "download",
+                "folder": "out",
+                "host_path": "b.bin",
+                "guest_path": "/tmp/b.bin"
+            },
+            "_meta": {"progressToken": null}
+        }
+    });
+    let started = backend.cp_started.notified();
+    client_in
+        .write_all(format!("{cp_null_tok}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+    started.await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    backend.cp_release.notify_one();
+
+    let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let val: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        val["id"], 201,
+        "expected direct cp result with no progress: {val}"
+    );
+
+    // 3. non-exec/cp tool even with a valid progressToken emits no progress notifications
+    let list_with_tok = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 202,
+        "method": "tools/call",
+        "params": {
+            "name": "list_targets",
+            "arguments": {},
+            "_meta": {"progressToken": "list-tok"}
+        }
+    });
+    client_in
+        .write_all(format!("{list_with_tok}\n").as_bytes())
+        .await
+        .unwrap();
+    client_in.flush().await.unwrap();
+
+    let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let val: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        val["id"], 202,
+        "non-exec/cp tool must not emit progress notifications: {val}"
+    );
+
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+    assert!(out_lines.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stdio_stops_progress_notifications_after_cancel_for_exec_and_cp() {
+    use ruxn_mcp::mcp::run_stdio_io;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let backend = Arc::new(ControlledAgentBackend::new(Duration::ZERO));
+    let server = McpServer::new(backend.clone()).with_progress_interval(Duration::from_millis(25));
+
+    let (mut client_in, server_stdin) = tokio::io::duplex(64 * 1024);
+    let (server_stdout, client_out) = tokio::io::duplex(64 * 1024);
+    let stdio_task = tokio::spawn(run_stdio_io(server, server_stdin, server_stdout));
+    let mut out_lines = BufReader::new(client_out).lines();
+
+    for (req_id, ping1_id, ping2_id, req) in [
+        (
+            300,
+            301,
+            302,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 300,
+                "method": "tools/call",
+                "params": {
+                    "name": "exec",
+                    "arguments": {"target_id": "mini", "command": "/bin/sleep", "args": ["60"]},
+                    "_meta": {"progressToken": "cancel-exec"}
+                }
+            }),
+        ),
+        (
+            310,
+            311,
+            312,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 310,
+                "method": "tools/call",
+                "params": {
+                    "name": "cp",
+                    "arguments": {
+                        "target_id": "mini",
+                        "direction": "upload",
+                        "folder": "in",
+                        "host_path": "big.bin",
+                        "guest_path": "/tmp/big.bin"
+                    },
+                    "_meta": {"progressToken": "cancel-cp"}
+                }
+            }),
+        ),
+    ] {
+        client_in
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        // Wait until at least two progress notifications have arrived.
+        for expected_min in 1..=2u64 {
+            let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+                .await
+                .expect("timed out waiting for pre-cancel progress")
+                .unwrap()
+                .expect("stdout closed before pre-cancel progress");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(msg["method"], "notifications/progress", "{msg}");
+            assert!(msg["params"]["progress"].as_u64().unwrap() >= expected_min);
+        }
+
+        // Cancel the request and send a ping fence right after it.
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": req_id, "reason": "stopped"}
+        });
+        let ping1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": ping1_id,
+            "method": "ping",
+            "params": {}
+        });
+        client_in
+            .write_all(format!("{cancel}\n{ping1}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        // Drain any progress notification queued before the server read cancel, until ping1 arrives.
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+                .await
+                .expect("timed out waiting for ping1 after cancel")
+                .unwrap()
+                .expect("stdout closed before ping1 after cancel");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                continue;
+            }
+            assert_eq!(
+                msg["id"], ping1_id,
+                "cancelled request {req_id} must not return a result: {msg}"
+            );
+            break;
+        }
+
+        // Wait several progress intervals and send ping2: ZERO progress notifications may follow.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let ping2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": ping2_id,
+            "method": "ping",
+            "params": {}
+        });
+        client_in
+            .write_all(format!("{ping2}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let line = tokio::time::timeout(Duration::from_secs(2), out_lines.next_line())
+            .await
+            .expect("timed out waiting for ping2")
+            .unwrap()
+            .expect("stdout closed before ping2");
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            val["id"], ping2_id,
+            "unexpected notification or response after cancel of {req_id}: {val}"
+        );
+    }
+
+    drop(client_in);
+    stdio_task.await.unwrap().unwrap();
+    assert!(out_lines.next_line().await.unwrap().is_none());
 }

@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ruxn_api::{
-    CapabilitiesResponse, ClipboardRequest, CreateSnapshotRequest, CreateTargetRequest,
-    GpuShareResponse, InputRequest, InputResponse, PowerAction, PowerResponse, ScreenshotData,
-    ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest, StreamTokenResponse, Target,
-    validate_clipboard_request, validate_identifier, validate_input_request,
-    validate_resize_request, validate_screenshot_params, validate_snapshot_request,
-    validate_step_request,
+    CapabilitiesResponse, ClipboardRequest, CpDirection, CpRequest, CpResponse,
+    CreateSnapshotRequest, CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse,
+    InputRequest, InputResponse, PowerAction, PowerResponse, ScreenshotData, ScreenshotParams,
+    SnapshotInfo, StepRequest, StreamTokenRequest, StreamTokenResponse, Target,
+    validate_clipboard_request, validate_cp_request, validate_exec_request, validate_identifier,
+    validate_input_request, validate_resize_request, validate_screenshot_params,
+    validate_snapshot_request, validate_step_request,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -20,6 +21,7 @@ use tokio::task::JoinHandle;
 use crate::local_reaper::{reap_once, spawn_reaper};
 use crate::local_screen::{LocalScreenEndpoint, LocalScreenPool};
 use crate::providers::guesthouse::GuesthouseProvider;
+use crate::providers::guesthouse_agent;
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
 use crate::providers::guesthouse_windows::{
     WindowsGuesthouseProvider, enrich_windows_endpoint, lan_address,
@@ -142,51 +144,58 @@ impl LocalBackend {
         Ok((self.guesthouse.list_all_targets().await?, false))
     }
 
+    async fn resolve_guesthouse_entry(
+        &self,
+        id: &str,
+    ) -> BackendResult<(Option<GuesthouseTargetEntry>, bool)> {
+        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
+        let entry = select_guesthouse_entry(entries, id)?;
+        Ok((entry, via_windows))
+    }
+
     async fn resolve_display(
         &self,
         id: &str,
         enrich: bool,
     ) -> BackendResult<(String, DisplayEndpoint, bool)> {
         validate_identifier("target", id)?;
-        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
-        for entry in entries {
-            if entry.target.id == id || entry.target.name == id {
-                if !entry.allow_mcp {
-                    return Err(mcp_disabled_error(&entry.target.name));
-                }
-                let mut ep = entry.endpoint.ok_or_else(|| {
-                    BackendError::NotSupported(format!(
-                        "VM '{}' does not have remote view enabled",
-                        entry.target.name
-                    ))
-                })?;
-                if via_windows && enrich {
-                    let info = self
-                        .guesthouse_win
-                        .remote_view(&entry.target.name)
-                        .await
-                        .ok();
-                    if let Some(share) = &info {
-                        match share.state.as_deref() {
-                            Some("failed") => {
-                                let why = share.reason.clone().unwrap_or_else(|| {
-                                    format!("remote view failed for VM '{}'", entry.target.name)
-                                });
-                                return Err(BackendError::Provider(why));
-                            }
-                            Some("off") => {
-                                return Err(BackendError::NotSupported(format!(
-                                    "VM '{}' does not have remote view enabled",
-                                    entry.target.name
-                                )));
-                            }
-                            _ => {}
-                        }
-                    }
-                    enrich_windows_endpoint(&mut ep, info.as_ref(), lan_address());
-                }
-                return Ok((entry.target.name, ep, via_windows));
+        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        if let Some(entry) = entry {
+            if !entry.allow_mcp {
+                return Err(mcp_disabled_error(&entry.target.name));
             }
+            let mut ep = entry.endpoint.ok_or_else(|| {
+                BackendError::NotSupported(format!(
+                    "VM '{}' does not have remote view enabled",
+                    entry.target.name
+                ))
+            })?;
+            if via_windows && enrich {
+                let info = self
+                    .guesthouse_win
+                    .remote_view(&entry.target.name)
+                    .await
+                    .ok();
+                if let Some(share) = &info {
+                    match share.state.as_deref() {
+                        Some("failed") => {
+                            let why = share.reason.clone().unwrap_or_else(|| {
+                                format!("remote view failed for VM '{}'", entry.target.name)
+                            });
+                            return Err(BackendError::Provider(why));
+                        }
+                        Some("off") => {
+                            return Err(BackendError::NotSupported(format!(
+                                "VM '{}' does not have remote view enabled",
+                                entry.target.name
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                enrich_windows_endpoint(&mut ep, info.as_ref(), lan_address());
+            }
+            return Ok((entry.target.name, ep, via_windows));
         }
         let hosts = self.remoteman.list_hosts();
         if let Some(h) = hosts
@@ -201,11 +210,8 @@ impl LocalBackend {
 
     async fn transport_for(&self, id: &str) -> BackendResult<Arc<dyn DisplayTransport>> {
         validate_identifier("target", id)?;
-        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
-        if let Some(entry) = entries
-            .into_iter()
-            .find(|e| e.target.id == id || e.target.name == id)
-        {
+        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        if let Some(entry) = entry {
             if !entry.allow_mcp {
                 return Err(mcp_disabled_error(&entry.target.name));
             }
@@ -246,11 +252,8 @@ impl LocalBackend {
 
     async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<(String, bool)> {
         validate_identifier("target", id)?;
-        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
-        if let Some(entry) = entries
-            .into_iter()
-            .find(|e| e.target.id == id || e.target.name == id)
-        {
+        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        if let Some(entry) = entry {
             if !entry.allow_mcp {
                 return Err(mcp_disabled_error(&entry.target.name));
             }
@@ -267,6 +270,66 @@ impl LocalBackend {
             )));
         }
         Err(BackendError::NotFound(format!("target '{id}' not found")))
+    }
+
+    async fn resolve_agent_target(
+        &self,
+        id: &str,
+    ) -> BackendResult<(GuesthouseTargetEntry, &std::path::Path)> {
+        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        if let Some(entry) = entry {
+            if via_windows {
+                return Err(BackendError::NotSupported(
+                    "Windows host local MCP exec/cp is not supported yet".into(),
+                ));
+            }
+            if !entry.allow_mcp {
+                return Err(mcp_disabled_error(&entry.target.name));
+            }
+            let vm_bin = self.guesthouse.vm_bin.as_deref().ok_or_else(|| {
+                BackendError::NotSupported("guesthouse-vm CLI is not present on this host".into())
+            })?;
+            return Ok((entry, vm_bin));
+        }
+        if self
+            .remoteman
+            .list_hosts()
+            .iter()
+            .any(|h| h.id == id || h.name == id || h.addr == id)
+        {
+            return Err(BackendError::NotSupported(format!(
+                "target '{id}' is a physical/remote host without Guesthouse guest agent support"
+            )));
+        }
+        Err(BackendError::NotFound(format!("target '{id}' not found")))
+    }
+}
+
+fn select_guesthouse_entry(
+    entries: Vec<GuesthouseTargetEntry>,
+    id: &str,
+) -> BackendResult<Option<GuesthouseTargetEntry>> {
+    let mut name_matches: Vec<GuesthouseTargetEntry> = Vec::new();
+    for entry in entries {
+        if entry.target.id == id {
+            return Ok(Some(entry));
+        }
+        if entry.target.name == id {
+            name_matches.push(entry);
+        }
+    }
+    match name_matches.len() {
+        0 => Ok(None),
+        1 => Ok(name_matches.into_iter().next()),
+        _ => Err(BackendError::Conflict(format!(
+            "target name '{id}' is ambiguous; use its machine id"
+        ))),
+    }
+}
+
+fn push_cap(caps: &mut Vec<String>, cap: &str) {
+    if !caps.iter().any(|c| c == cap) {
+        caps.push(cap.to_owned());
     }
 }
 
@@ -293,6 +356,9 @@ impl Backend for LocalBackend {
                 "stream_token".to_owned(),
             ]);
         }
+        if self.guesthouse.has_lifecycle() {
+            features.extend(["exec".to_owned(), "cp".to_owned()]);
+        }
         if self.pool.ctl_bin().is_some() {
             for cap in ["observe", "input", "resize", "clipboard", "stream_token"] {
                 if !features.iter().any(|c| c == cap) {
@@ -309,7 +375,8 @@ impl Backend for LocalBackend {
     async fn list_targets(&self) -> BackendResult<Vec<Target>> {
         let mut targets = Vec::new();
         let has_ctl = self.pool.ctl_bin().is_some();
-        let (entries, _) = self.gather_guesthouse_vms().await?;
+        let has_agent_cli = self.guesthouse.has_lifecycle();
+        let (entries, via_windows) = self.gather_guesthouse_vms().await?;
         for entry in entries.into_iter().filter(|e| e.allow_mcp) {
             let mut vm = entry.target;
             if entry.supports_local_screen || (entry.endpoint.is_some() && has_ctl) {
@@ -321,6 +388,23 @@ impl Backend for LocalBackend {
             }
             if entry.endpoint.is_some() && !vm.capabilities.iter().any(|c| c == "stream_token") {
                 vm.capabilities.push("stream_token".to_owned());
+            }
+            if !via_windows && has_agent_cli {
+                if entry.allow_mcp_exec {
+                    push_cap(&mut vm.capabilities, "exec");
+                    if entry.allow_mcp_admin {
+                        push_cap(&mut vm.capabilities, "exec_admin");
+                    }
+                }
+                if entry.mcp_folders.iter().any(|f| f.mode.allows_upload()) {
+                    push_cap(&mut vm.capabilities, "cp_upload");
+                }
+                if entry.mcp_folders.iter().any(|f| f.mode.allows_download()) {
+                    push_cap(&mut vm.capabilities, "cp_download");
+                }
+                vm.mcp_folders = entry.mcp_folders;
+            } else {
+                vm.mcp_folders.clear();
             }
             targets.push(vm);
         }
@@ -481,6 +565,83 @@ impl Backend for LocalBackend {
 
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
         self.guesthouse.gpu_share().await
+    }
+
+    async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+        validate_identifier("target", id)?;
+        validate_exec_request(&req)?;
+        let (entry, vm_bin) = self.resolve_agent_target(id).await?;
+        if !entry.allow_mcp_exec {
+            return Err(BackendError::Forbidden(format!(
+                "MCP exec is disabled for VM '{}'. Enable it with `guesthouse-vm set {} allow-mcp-exec on`.",
+                entry.target.name, entry.target.id
+            )));
+        }
+        if req.admin && !entry.allow_mcp_admin {
+            return Err(BackendError::Forbidden(format!(
+                "MCP admin exec is disabled for VM '{}'. Enable it with `guesthouse-vm set {} allow-mcp-admin on`.",
+                entry.target.name, entry.target.id
+            )));
+        }
+        guesthouse_agent::run_exec_with_grace(
+            vm_bin,
+            &entry.target.id,
+            &req,
+            self.guesthouse.agent_outer_grace,
+            self.guesthouse.agent_cancel_grace,
+        )
+        .await
+    }
+
+    async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+        validate_identifier("target", id)?;
+        validate_cp_request(&req)?;
+        let (entry, vm_bin) = self.resolve_agent_target(id).await?;
+        let folder = entry
+            .mcp_folders
+            .iter()
+            .find(|f| f.name == req.folder)
+            .ok_or_else(|| {
+                BackendError::Forbidden(format!(
+                    "MCP folder '{}' is not allowlisted for VM '{}'",
+                    req.folder, entry.target.name
+                ))
+            })?;
+        let allowed = match req.direction {
+            CpDirection::Upload => folder.mode.allows_upload(),
+            CpDirection::Download => folder.mode.allows_download(),
+        };
+        if !allowed {
+            let need = match req.direction {
+                CpDirection::Upload => "read or read_write",
+                CpDirection::Download => "write or read_write",
+            };
+            return Err(BackendError::Forbidden(format!(
+                "MCP folder '{}' on VM '{}' does not allow {} (requires {} mode)",
+                req.folder,
+                entry.target.name,
+                req.direction.as_str(),
+                need
+            )));
+        }
+        if !folder.hidden && ruxn_api::path_has_hidden_component(&req.host_path) {
+            return Err(BackendError::Forbidden(format!(
+                "MCP folder '{}' on VM '{}' does not allow hidden files or directories",
+                req.folder, entry.target.name
+            )));
+        }
+        let cancel_grace = match req.direction {
+            CpDirection::Upload => self.guesthouse.agent_upload_cancel_grace,
+            CpDirection::Download => self.guesthouse.agent_cancel_grace,
+        };
+        guesthouse_agent::run_cp_with_grace(
+            vm_bin,
+            &entry.target.id,
+            &req,
+            self.guesthouse.agent_outer_grace,
+            cancel_grace,
+        )
+        .await
     }
 
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {

@@ -71,6 +71,7 @@ impl RemotemanHost {
                 "clipboard".into(),
                 "stream_token".into(),
             ],
+            mcp_folders: Vec::new(),
             gpu_share: None,
         }
     }
