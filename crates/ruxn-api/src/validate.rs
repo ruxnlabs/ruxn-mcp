@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
+use base64::Engine;
 use serde::Serialize;
 
 use crate::exec::{
-    CpRequest, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, MAX_AGENT_WAIT_MS, MAX_EXEC_PAYLOAD_BYTES,
-    MAX_EXEC_TIMEOUT_MS, MAX_PATH_BYTES, is_false,
+    CpDirection, CpRequest, CpResponse, DEFAULT_EXEC_TIMEOUT_MS, ExecRequest, MAX_AGENT_WAIT_MS,
+    MAX_EXEC_PAYLOAD_BYTES, MAX_EXEC_STDIN_BASE64_BYTES, MAX_EXEC_STDIN_BYTES, MAX_EXEC_TIMEOUT_MS,
+    MAX_PATH_BYTES, is_false,
 };
 use crate::input::{
     ClipboardRequest, InputAction, InputRequest, ResizeRequest, ScreenshotParams, StepRequest,
@@ -163,6 +165,51 @@ pub fn validate_folder_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Validates and decodes optional `stdin` / `stdin_base64` on an [`ExecRequest`].
+/// Error messages never include any stdin contents.
+pub fn decode_exec_stdin(req: &ExecRequest) -> Result<Option<Vec<u8>>, ValidationError> {
+    match (&req.stdin, &req.stdin_base64) {
+        (Some(_), Some(_)) => Err(ValidationError::Invalid(
+            "stdin and stdin_base64 cannot be combined".into(),
+        )),
+        (Some(text), None) => {
+            if text.len() > MAX_EXEC_STDIN_BYTES {
+                return Err(ValidationError::Invalid(format!(
+                    "exec stdin exceeds {MAX_EXEC_STDIN_BYTES} bytes"
+                )));
+            }
+            Ok(Some(text.as_bytes().to_vec()))
+        }
+        (None, Some(b64)) => {
+            if b64.len() > MAX_EXEC_STDIN_BASE64_BYTES {
+                let prefix_looks_b64 = b64.as_bytes()[..MAX_EXEC_STDIN_BASE64_BYTES]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+                if prefix_looks_b64 {
+                    return Err(ValidationError::Invalid(format!(
+                        "exec stdin exceeds {MAX_EXEC_STDIN_BYTES} bytes"
+                    )));
+                }
+                return Err(ValidationError::Invalid(
+                    "stdin_base64 must be valid standard base64".into(),
+                ));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| {
+                    ValidationError::Invalid("stdin_base64 must be valid standard base64".into())
+                })?;
+            if decoded.len() > MAX_EXEC_STDIN_BYTES {
+                return Err(ValidationError::Invalid(format!(
+                    "exec stdin exceeds {MAX_EXEC_STDIN_BYTES} bytes"
+                )));
+            }
+            Ok(Some(decoded))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 pub fn validate_exec_request(req: &ExecRequest) -> Result<(), ValidationError> {
     if req.command.is_empty() {
         return Err(ValidationError::Invalid("command cannot be empty".into()));
@@ -216,6 +263,7 @@ pub fn validate_exec_request(req: &ExecRequest) -> Result<(), ValidationError> {
                 .into(),
         ));
     }
+    let has_stdin = decode_exec_stdin(req)?.is_some();
 
     let mut raw_bytes = req.command.len();
     for arg in &req.args {
@@ -233,17 +281,20 @@ pub fn validate_exec_request(req: &ExecRequest) -> Result<(), ValidationError> {
         )));
     }
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
-    let wire_v1 = WireExecV1 {
-        kind: "exec",
-        command: &req.command,
-        args: &req.args,
-        cwd: req.cwd.as_deref(),
-        env: EnvPairs(&req.env),
-        admin: req.admin,
-        desktop: req.desktop,
-        timeout_ms: Some(timeout_ms),
-    };
-    check_serialized_size(&wire_v1, MAX_EXEC_PAYLOAD_BYTES)?;
+    // `stdin` is exclusively an agent.sock v2 feature and never serialized as a legacy v1 OPEN frame.
+    if !has_stdin {
+        let wire_v1 = WireExecV1 {
+            kind: "exec",
+            command: &req.command,
+            args: &req.args,
+            cwd: req.cwd.as_deref(),
+            env: EnvPairs(&req.env),
+            admin: req.admin,
+            desktop: req.desktop,
+            timeout_ms: Some(timeout_ms),
+        };
+        check_serialized_size(&wire_v1, MAX_EXEC_PAYLOAD_BYTES)?;
+    }
 
     let wire_v2 = WireExecV2 {
         op: "exec",
@@ -255,6 +306,7 @@ pub fn validate_exec_request(req: &ExecRequest) -> Result<(), ValidationError> {
         env: &req.env,
         admin: req.admin,
         desktop: req.desktop,
+        stdin: has_stdin,
         timeout_ms: Some(timeout_ms),
     };
     check_serialized_size(&wire_v2, MAX_EXEC_PAYLOAD_BYTES)?;
@@ -297,6 +349,7 @@ struct WireExecV1<'a> {
 
 /// Wire shape of Guesthouse v2 `OpenRequestV2::Exec` (`shared/guest-exec/src/v2.rs`).
 /// `admin` is serialized unconditionally to match `OpenRequestV2::Exec` (`#[serde(default)]`).
+/// `stdin` is only a boolean flag in `OPEN`; the input bytes flow over `DATA`/`CREDIT` frames.
 #[derive(Serialize)]
 struct WireExecV2<'a> {
     op: &'static str,
@@ -308,6 +361,8 @@ struct WireExecV2<'a> {
     admin: bool,
     #[serde(skip_serializing_if = "is_false")]
     desktop: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    stdin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
 }
@@ -351,13 +406,82 @@ fn check_serialized_size<T: Serialize>(value: &T, limit: usize) -> Result<(), Va
 }
 
 /// Returns true if a validated relative `host_path` contains any hidden (dot-prefixed) component.
+/// The special allowlisted folder root `"."` (used only for recursive uploads) is not hidden.
 pub fn path_has_hidden_component(path: &str) -> bool {
     path != "." && path.split('/').any(|seg| seg.starts_with('.'))
 }
 
-/// Returns true if `path` obeys the relative-name contract for structured `cp` entry notices.
+pub fn validate_cp_request(req: &CpRequest) -> Result<(), ValidationError> {
+    validate_folder_name(&req.folder)?;
+    validate_relative_host_path(&req.host_path, req.recursive, req.direction)?;
+    if req.guest_path.is_empty() {
+        return Err(ValidationError::Invalid(
+            "guest_path cannot be empty".into(),
+        ));
+    }
+    if req.guest_path.len() > MAX_PATH_BYTES {
+        return Err(ValidationError::Invalid(format!(
+            "guest_path exceeds {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if req.guest_path.contains('\0') {
+        return Err(ValidationError::Invalid(
+            "guest_path cannot contain NUL byte".into(),
+        ));
+    }
+    if req.recursive
+        && req.direction == CpDirection::Upload
+        && req.host_path == "."
+        && is_non_concrete_guest_dir(&req.guest_path)
+    {
+        return Err(ValidationError::Invalid(
+            "guest_path must name a concrete target directory (without a trailing '/', '\\', '.' or '..') when host_path is '.'"
+                .into(),
+        ));
+    }
+    if let Some(ms) = req.timeout_ms
+        && !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)
+    {
+        return Err(ValidationError::Invalid(format!(
+            "timeout_ms must be 1..={MAX_EXEC_TIMEOUT_MS}"
+        )));
+    }
+    validate_wait(req.wait_ms)
+}
+
+fn is_non_concrete_guest_dir(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive_stripped = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &path[2..]
+    } else {
+        path
+    };
+    drive_stripped.is_empty()
+        || path.ends_with('/')
+        || path.ends_with('\\')
+        || drive_stripped == "."
+        || drive_stripped == ".."
+        || path.ends_with("/.")
+        || path.ends_with("/..")
+        || path.ends_with(r"\.")
+        || path.ends_with(r"\..")
+}
+
+/// Returns true if `path` obeys the relative-name contract for `CpResponse.skipped` entries.
 pub fn is_valid_relative_cp_entry(path: &str) -> bool {
-    validate_relative_cp_entry(path).is_ok()
+    validate_relative_cp_skipped_entry(path).is_ok()
+}
+
+/// Validates that every entry reported in `CpResponse.skipped` obeys the documented
+/// relative-name contract (no absolute paths, embedded paths, URI schemes, drive prefixes,
+/// ASCII/Unicode quotes, CLI flags before `/`, backslashes, control characters, empty segments,
+/// or `.` / `..` traversal) while allowing ordinary relative filenames such as
+/// `docs/Report (1).pdf`, `O'Brien/report.pdf`, `my docs/report - final.pdf`, and `café/.git`.
+pub fn validate_cp_response(resp: &CpResponse) -> Result<(), ValidationError> {
+    for entry in &resp.skipped {
+        validate_relative_cp_skipped_entry(entry)?;
+    }
+    Ok(())
 }
 
 fn is_disallowed_quote_char(c: char) -> bool {
@@ -406,6 +530,7 @@ fn is_valid_segment_start(segment: &str, first: char) -> bool {
     if first.is_alphanumeric() || matches!(first, '.' | '_') {
         return true;
     }
+    // Allow scoped package directories like `@scope` when followed by an alphanumeric character.
     first == '@' && segment.chars().nth(1).is_some_and(char::is_alphanumeric)
 }
 
@@ -425,8 +550,9 @@ fn is_valid_segment_end(segment: &str, last: char, is_final: bool) -> bool {
     false
 }
 
-fn validate_relative_cp_entry(path: &str) -> Result<(), ValidationError> {
-    let err = || ValidationError::Invalid("cp entry must be a relative path".into());
+fn validate_relative_cp_skipped_entry(path: &str) -> Result<(), ValidationError> {
+    let err =
+        || ValidationError::Invalid("cp response skipped entry must be a relative path".into());
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return Err(err());
     }
@@ -476,34 +602,6 @@ fn validate_relative_cp_entry(path: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-pub fn validate_cp_request(req: &CpRequest) -> Result<(), ValidationError> {
-    validate_folder_name(&req.folder)?;
-    validate_relative_host_path(&req.host_path)?;
-    if req.guest_path.is_empty() {
-        return Err(ValidationError::Invalid(
-            "guest_path cannot be empty".into(),
-        ));
-    }
-    if req.guest_path.len() > MAX_PATH_BYTES {
-        return Err(ValidationError::Invalid(format!(
-            "guest_path exceeds {MAX_PATH_BYTES} bytes"
-        )));
-    }
-    if req.guest_path.contains('\0') {
-        return Err(ValidationError::Invalid(
-            "guest_path cannot contain NUL byte".into(),
-        ));
-    }
-    if let Some(ms) = req.timeout_ms
-        && !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)
-    {
-        return Err(ValidationError::Invalid(format!(
-            "timeout_ms must be 1..={MAX_EXEC_TIMEOUT_MS}"
-        )));
-    }
-    validate_wait(req.wait_ms)
-}
-
 fn validate_wait(wait_ms: Option<u64>) -> Result<(), ValidationError> {
     match wait_ms {
         Some(ms) if !(1..=MAX_AGENT_WAIT_MS).contains(&ms) => Err(ValidationError::Invalid(
@@ -513,9 +611,25 @@ fn validate_wait(wait_ms: Option<u64>) -> Result<(), ValidationError> {
     }
 }
 
-fn validate_relative_host_path(path: &str) -> Result<(), ValidationError> {
+fn validate_relative_host_path(
+    path: &str,
+    recursive: bool,
+    direction: CpDirection,
+) -> Result<(), ValidationError> {
     if path.is_empty() {
         return Err(ValidationError::Invalid("host_path cannot be empty".into()));
+    }
+    if path == "." {
+        return match (recursive, direction) {
+            (true, CpDirection::Upload) => Ok(()),
+            (true, CpDirection::Download) => Err(ValidationError::Invalid(
+                "host_path cannot be '.' for recursive download: specify a new subdirectory inside the allowlisted folder"
+                    .into(),
+            )),
+            (false, _) => Err(ValidationError::Invalid(
+                "host_path cannot contain '.' or '..' components".into(),
+            )),
+        };
     }
     if path.len() > MAX_PATH_BYTES {
         return Err(ValidationError::Invalid(format!(
@@ -685,6 +799,8 @@ mod tests {
             env: BTreeMap::from([("KEY".into(), "val".into())]),
             admin: false,
             desktop: false,
+            stdin: None,
+            stdin_base64: None,
             timeout_ms: Some(1000),
             wait_ms: None,
         };
@@ -786,6 +902,8 @@ mod tests {
             env: BTreeMap::new(),
             admin: false,
             desktop: false,
+            stdin: None,
+            stdin_base64: None,
             timeout_ms: None,
             wait_ms: None,
         };
@@ -801,6 +919,8 @@ mod tests {
             env: BTreeMap::from([("SECRET".into(), quote_secret)]),
             admin: false,
             desktop: false,
+            stdin: None,
+            stdin_base64: None,
             timeout_ms: None,
             wait_ms: None,
         };
@@ -826,6 +946,7 @@ mod tests {
             env: &env_full,
             admin: true,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(10_000),
         };
         assert_eq!(
@@ -844,11 +965,30 @@ mod tests {
             env: &empty_env,
             admin: false,
             desktop: false,
+            stdin: false,
             timeout_ms: None,
         };
         assert_eq!(
             serde_json::to_string(&v2_bare).unwrap(),
             r#"{"op":"exec","argv":["build.exe"],"admin":false}"#
+        );
+
+        let v2_stdin = WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "cat",
+                args: &[],
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            stdin: true,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&v2_stdin).unwrap(),
+            r#"{"op":"exec","argv":["cat"],"admin":false,"stdin":true}"#
         );
 
         let v1_full = WireExecV1 {
@@ -892,6 +1032,7 @@ mod tests {
             env: &empty_env,
             admin: false,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
         })
         .unwrap()
@@ -908,6 +1049,7 @@ mod tests {
             env: &empty_env,
             admin: false,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
         };
         assert_eq!(
@@ -927,6 +1069,7 @@ mod tests {
             env: &empty_env,
             admin: false,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
         };
         assert_eq!(
@@ -956,6 +1099,8 @@ mod tests {
             env: BTreeMap::new(),
             admin: false,
             desktop: false,
+            stdin: None,
+            stdin_base64: None,
             timeout_ms: None,
             wait_ms: None,
         };
@@ -968,10 +1113,175 @@ mod tests {
             env: BTreeMap::new(),
             admin: false,
             desktop: false,
+            stdin: None,
+            stdin_base64: None,
             timeout_ms: None,
             wait_ms: None,
         };
         assert!(validate_exec_request(&req_over_limit).is_err());
+
+        // Exact 65,536 / 65,537 byte v2 OPEN boundary WITH explicit stdin (128 KiB), where legacy v1
+        // serialization would exceed 65,536 bytes but v2 OPEN fits exactly.
+        let v2_stdin_base_len = serde_json::to_vec(&WireExecV2 {
+            op: "exec",
+            argv: Argv {
+                command: "x",
+                args: &[String::new()],
+            },
+            cwd: None,
+            env: &empty_env,
+            admin: false,
+            desktop: false,
+            stdin: true,
+            timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
+        })
+        .unwrap()
+        .len();
+        let v2_stdin_fits = MAX_EXEC_PAYLOAD_BYTES - v2_stdin_base_len;
+        assert_eq!(v2_stdin_fits, 65_460);
+
+        let v2_stdin_at_limit = ExecRequest {
+            command: "x".into(),
+            args: vec!["a".repeat(v2_stdin_fits)],
+            cwd: None,
+            env: BTreeMap::new(),
+            admin: false,
+            desktop: false,
+            stdin: Some("\0".repeat(MAX_EXEC_STDIN_BYTES)),
+            stdin_base64: None,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        assert!(validate_exec_request(&v2_stdin_at_limit).is_ok());
+
+        let v2_stdin_over_limit = ExecRequest {
+            args: vec!["a".repeat(v2_stdin_fits + 1)],
+            ..v2_stdin_at_limit
+        };
+        assert!(validate_exec_request(&v2_stdin_over_limit).is_err());
+    }
+
+    #[test]
+    fn validates_exec_stdin_text_binary_bounds_and_never_leaks_content() {
+        let base = ExecRequest {
+            command: "/bin/cat".into(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
+            admin: false,
+            desktop: false,
+            stdin: None,
+            stdin_base64: None,
+            timeout_ms: Some(5000),
+            wait_ms: None,
+        };
+
+        // Empty explicit stdin and NUL-containing UTF-8 text are valid.
+        let empty_text = ExecRequest {
+            stdin: Some(String::new()),
+            ..base.clone()
+        };
+        assert_eq!(decode_exec_stdin(&empty_text).unwrap(), Some(Vec::new()));
+        assert!(validate_exec_request(&empty_text).is_ok());
+
+        let with_nul = ExecRequest {
+            stdin: Some("a\0b\n".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            decode_exec_stdin(&with_nul).unwrap(),
+            Some(b"a\0b\n".to_vec())
+        );
+        assert!(validate_exec_request(&with_nul).is_ok());
+
+        // Binary base64 round-trip (including non-UTF-8 bytes and NUL).
+        let raw_bin = vec![0x00, 0xff, 0xfe, 0x01, 0x80];
+        let b64_req = ExecRequest {
+            stdin_base64: Some(base64::engine::general_purpose::STANDARD.encode(&raw_bin)),
+            ..base.clone()
+        };
+        assert_eq!(decode_exec_stdin(&b64_req).unwrap(), Some(raw_bin));
+        assert!(validate_exec_request(&b64_req).is_ok());
+
+        let empty_b64 = ExecRequest {
+            stdin_base64: Some(String::new()),
+            ..base.clone()
+        };
+        assert_eq!(decode_exec_stdin(&empty_b64).unwrap(), Some(Vec::new()));
+
+        // Mutual exclusion.
+        let both = ExecRequest {
+            stdin: Some("secret-text".into()),
+            stdin_base64: Some("c2VjcmV0".into()),
+            ..base.clone()
+        };
+        let err = validate_exec_request(&both).unwrap_err().to_string();
+        assert!(err.contains("cannot be combined"), "{err}");
+        assert!(!err.contains("secret-text") && !err.contains("c2VjcmV0"));
+
+        // Invalid base64 (bad alphabet, missing padding, whitespace, non-canonical trailing bits)
+        // must fail with static error text that never leaks input.
+        for bad in [
+            "not-valid!base64-secret",
+            "YQ",     // missing padding
+            "YQ==\n", // trailing whitespace
+            "AB==",   // non-canonical trailing bits
+            "YQ == ", // embedded whitespace
+        ] {
+            let req = ExecRequest {
+                stdin_base64: Some(bad.into()),
+                ..base.clone()
+            };
+            let err = validate_exec_request(&req).unwrap_err().to_string();
+            assert!(err.contains("valid standard base64"), "{bad:?}: {err}");
+            assert!(!err.contains(bad), "leaked input in error: {err}");
+        }
+
+        // Exact 128 KiB stdin limit (separate from 64 KiB OPEN limit).
+        let max_text = ExecRequest {
+            command: "/bin/cat".into(),
+            args: vec!["x".repeat(60_000)],
+            stdin: Some("\0".repeat(MAX_EXEC_STDIN_BYTES)),
+            ..base.clone()
+        };
+        assert!(validate_exec_request(&max_text).is_ok());
+
+        let over_text = ExecRequest {
+            stdin: Some("s".repeat(MAX_EXEC_STDIN_BYTES + 1)),
+            ..base.clone()
+        };
+        let err = validate_exec_request(&over_text).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!err.contains("ssss"), "{err}");
+
+        let max_bin = vec![0xab; MAX_EXEC_STDIN_BYTES];
+        let max_b64 = ExecRequest {
+            stdin_base64: Some(base64::engine::general_purpose::STANDARD.encode(&max_bin)),
+            ..base.clone()
+        };
+        assert_eq!(
+            decode_exec_stdin(&max_b64).unwrap().unwrap().len(),
+            MAX_EXEC_STDIN_BYTES
+        );
+        assert!(validate_exec_request(&max_b64).is_ok());
+
+        // 131,073 bytes still encodes to 174,764 base64 chars, so post-decode length check must catch it.
+        let over_bin_1 = vec![0xcd; MAX_EXEC_STDIN_BYTES + 1];
+        let over_b64_1 = base64::engine::general_purpose::STANDARD.encode(&over_bin_1);
+        assert_eq!(over_b64_1.len(), MAX_EXEC_STDIN_BASE64_BYTES);
+        let over_b64_req = ExecRequest {
+            stdin_base64: Some(over_b64_1),
+            ..base.clone()
+        };
+        assert!(validate_exec_request(&over_b64_req).is_err());
+
+        // > MAX_EXEC_STDIN_BASE64_BYTES fails without decoding.
+        let huge_b64 = ExecRequest {
+            stdin_base64: Some("A".repeat(MAX_EXEC_STDIN_BASE64_BYTES + 4)),
+            ..base.clone()
+        };
+        let err = validate_exec_request(&huge_b64).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
     }
 
     #[test]
@@ -981,6 +1291,7 @@ mod tests {
             folder: "in".into(),
             host_path: "sub/file.txt".into(),
             guest_path: "/tmp/file.txt".into(),
+            recursive: false,
             timeout_ms: Some(30_000),
             wait_ms: None,
         };
@@ -989,6 +1300,60 @@ mod tests {
         let mut dotfile = base.clone();
         dotfile.host_path = "sub/.hidden/a..b.txt".into();
         assert!(validate_cp_request(&dotfile).is_ok());
+        assert!(path_has_hidden_component(&dotfile.host_path));
+        assert!(path_has_hidden_component(".env"));
+        assert!(!path_has_hidden_component("sub/a..b.txt"));
+        assert!(!path_has_hidden_component("."));
+
+        // Recursive upload allows host_path "." ONLY with concrete guest_path (no trailing slash).
+        let rec_root_up = CpRequest {
+            recursive: true,
+            host_path: ".".into(),
+            guest_path: "/tmp/project".into(),
+            ..base.clone()
+        };
+        assert!(validate_cp_request(&rec_root_up).is_ok());
+
+        for trailing_guest in ["/tmp/project/", r"C:\work\project\"] {
+            let bad = CpRequest {
+                guest_path: trailing_guest.into(),
+                ..rec_root_up.clone()
+            };
+            assert!(
+                validate_cp_request(&bad).is_err(),
+                "expected error for guest_path {trailing_guest:?}"
+            );
+        }
+
+        // Recursive download rejects host_path ".".
+        let rec_root_down = CpRequest {
+            direction: CpDirection::Download,
+            recursive: true,
+            host_path: ".".into(),
+            guest_path: "/tmp/out".into(),
+            ..base.clone()
+        };
+        assert!(validate_cp_request(&rec_root_down).is_err());
+
+        // Recursive download allows a named relative subdirectory.
+        let rec_sub_down = CpRequest {
+            host_path: "run-1/out".into(),
+            ..rec_root_down
+        };
+        assert!(validate_cp_request(&rec_sub_down).is_ok());
+
+        // Recursive upload still rejects ./sub, sub/., .., etc.
+        for bad_rec in ["./sub", "sub/.", "../out", "a/../b", "/abs", "sub/", "a\\b"] {
+            let bad = CpRequest {
+                recursive: true,
+                host_path: bad_rec.into(),
+                ..base.clone()
+            };
+            assert!(
+                validate_cp_request(&bad).is_err(),
+                "expected error for recursive host_path {bad_rec:?}"
+            );
+        }
 
         for bad_host in [
             "",
@@ -1037,5 +1402,99 @@ mod tests {
         assert!(validate_cp_request(&bad_timeout).is_err());
         bad_timeout.timeout_ms = Some(MAX_EXEC_TIMEOUT_MS + 1);
         assert!(validate_cp_request(&bad_timeout).is_err());
+
+        // Whole-folder '.' uploads reject non-concrete guest_path values (trailing '/'/'\' or '.'/'..').
+        for bad_guest in [
+            "/tmp/dst/",
+            r"C:\dst\",
+            ".",
+            "..",
+            "/tmp/.",
+            "/tmp/..",
+            r"C:\.",
+            r"C:\..",
+            "C:",
+            "C:.",
+            "C:..",
+        ] {
+            let mut req = base.clone();
+            req.recursive = true;
+            req.host_path = ".".into();
+            req.guest_path = bad_guest.into();
+            assert!(
+                validate_cp_request(&req).is_err(),
+                "expected error for guest_path {bad_guest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_cp_response_skipped_entries_as_relative_paths() {
+        let valid = CpResponse {
+            bytes: 42,
+            error: None,
+            message: None,
+            files: Some(2),
+            skipped: vec![
+                "a.txt".into(),
+                "sub/dir/b.txt".into(),
+                "dir/.hidden".into(),
+                "café/.git".into(),
+                "my docs/report.pdf".into(),
+                "docs/Report (1).pdf".into(),
+                "O'Brien/report.pdf".into(),
+                "my docs/report - final.pdf".into(),
+                "C++/main.cpp".into(),
+                "docs (1)/file.txt".into(),
+                "@scope/lib/.git".into(),
+                "cafe\u{0301}/.git".into(),
+            ],
+        };
+        assert!(validate_cp_response(&valid).is_ok());
+
+        for bad in [
+            "/mock/root/f1",
+            "could not read /srv/ReviewFixtureMcp6/rw/sub/lost",
+            "could not read \u{2018}/srv/ReviewFixtureMcp6/rw/sub/lost\u{2019}",
+            "\u{2018}/srv/ReviewFixtureMcp6/rw/sub/lost\u{2019}",
+            "\u{201C}/srv/ReviewFixtureMcp6/rw/sub/lost\u{201D}",
+            "\u{201E}/srv/ReviewFixtureMcp6/rw/sub/lost\u{201C}",
+            "\u{00AB}/srv/ReviewFixtureMcp6/rw/sub/lost\u{00BB}",
+            "\"/srv/ReviewFixtureMcp6/rw/sub/lost\"",
+            "'/srv/ReviewFixtureMcp6/rw/sub/lost'",
+            "file:/srv/ReviewFixtureMcp6/rw/sub/lost",
+            "file:///srv/ReviewFixtureMcp6/rw/sub/lost",
+            "tar -C/srv/ReviewFixtureMcp6/rw/sub/lost",
+            "-C/srv/ReviewFixtureMcp6/rw/sub/lost",
+            "path=/srv/ReviewFixtureMcp6/rw/sub/lost",
+            "could not read (/srv/ReviewFixtureMcp6/rw/sub/lost)",
+            r"C:\Users\secret\f2",
+            "C:/Users/secret/f2",
+            "c:relative-drive",
+            r"\\server\share\f2",
+            r"\rooted\f2",
+            "../other/f3",
+            "a/../b",
+            ".",
+            "./a",
+            "a/.",
+            "",
+            "a/",
+            "a//b",
+            "~/secret",
+            "%2Fsrv%2Fsecret",
+            "bad\0name",
+            "bad\nname",
+        ] {
+            let resp = CpResponse {
+                skipped: vec![bad.into()],
+                ..CpResponse::default()
+            };
+            let err = validate_cp_response(&resp).unwrap_err().to_string();
+            assert_eq!(
+                err, "cp response skipped entry must be a relative path",
+                "{bad:?}: {err}"
+            );
+        }
     }
 }

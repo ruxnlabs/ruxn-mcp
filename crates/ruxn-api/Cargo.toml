@@ -7,6 +7,7 @@ publish = true
 description = "Shared v1 HTTP/JSON contract types and validation for ruxn-mcp and ruxn-fleet"
 
 [dependencies]
+base64 = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

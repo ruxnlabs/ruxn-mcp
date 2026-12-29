@@ -180,6 +180,12 @@ struct ExecArgs {
     admin: bool,
     #[serde(default)]
     desktop: bool,
+    /// Optional UTF-8 text to pass to the command's stdin (mutually exclusive with stdin_base64, max 128 KiB).
+    #[serde(default)]
+    stdin: Option<String>,
+    /// Optional strict standard base64-encoded bytes to pass to the command's stdin (mutually exclusive with stdin, max 128 KiB decoded).
+    #[serde(default)]
+    stdin_base64: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
@@ -194,6 +200,9 @@ struct CpArgs {
     folder: String,
     host_path: String,
     guest_path: String,
+    /// Copy a directory tree recursively instead of a single file (defaults to false).
+    #[serde(default)]
+    recursive: bool,
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
@@ -262,12 +271,12 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "exec",
-            "Run a command directly in a running VM via the guest agent (no shell; pass command and args separately). Requires allow-mcp-exec on the VM (and allow-mcp-admin when admin is true). Stdout and stderr are each capped at 32 KiB (truncated=true when cut). Default timeout is 600000 ms (max 600000 ms). A command can be given a shorter timeout_ms. Without wait_ms the time includes the wait for the guest's agent, and the message of a timeout says so when nothing was started. Set desktop to true for a program that opens a window or talks to the desktop. Set wait_ms (max 600000) after starting a VM to wait until it answers.",
+            "Run a command directly in a running VM via the guest agent (no shell; pass command and args separately). Requires allow-mcp-exec on the VM (and allow-mcp-admin when admin is true). Stdout and stderr are each capped at 32 KiB (truncated=true when cut). Pass optional stdin (UTF-8 text) or stdin_base64 (standard base64 for binary data), mutually exclusive, up to 128 KiB decoded; when omitted, stdin is closed immediately (EOF). Never pass host file paths as stdin. Default timeout is 600000 ms (max 600000 ms). A command can be given a shorter timeout_ms. Without wait_ms the time includes the wait for the guest's agent, and the message of a timeout says so when nothing was started. Set desktop to true for a program that opens a window or talks to the desktop. Set wait_ms (max 600000) after starting a VM to wait until it answers.",
             schema_json::<ExecArgs>(),
         ),
         tool_def(
             "cp",
-            "Copy a single file between an allowlisted host folder and a running VM (direction: upload copies host->guest and requires read/read_write mode; download copies guest->host and requires write/read_write mode). host_path is relative to the allowlisted folder. Default timeout is 120000 ms (max 600000 ms). Set wait_ms (max 600000) after starting a VM to wait until it answers.",
+            "Copy a single file, or with recursive=true a directory tree, between an allowlisted host folder and a running VM (direction: upload copies host->guest and requires read/read_write mode; download copies guest->host and requires write/read_write mode). host_path is relative to the allowlisted folder ('.' is allowed only for recursive upload with a concrete guest_path without a trailing '/' or '\\'; recursive download never overwrites an existing host_path). Folder mode and hidden-file policy apply to the entire tree; symlinks and special files are refused. Default timeout is 120000 ms (max 600000 ms). Set wait_ms (max 600000) after starting a VM to wait until it answers.",
             schema_json::<CpArgs>(),
         ),
     ]
@@ -455,28 +464,33 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
             .await
             .map(|g| ToolResult::text(json!(g))),
         "exec" => {
-            let a: ExecArgs = match parse_args(args) {
+            let a: ExecArgs = match parse_exec_args(args) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let req = ExecRequest {
+            let exec_req = ExecRequest {
                 command: a.command,
                 args: a.args,
                 cwd: a.cwd,
                 env: a.env,
                 admin: a.admin,
                 desktop: a.desktop,
+                stdin: a.stdin,
+                stdin_base64: a.stdin_base64,
                 timeout_ms: a.timeout_ms,
                 wait_ms: a.wait_ms,
             };
-            let redactor = ExecRedactor::from_request(&req);
-            return match backend.exec_target(&a.target_id, req).await {
-                Ok(r) => ToolResult::text(json!(r)),
+            let redactor = ExecRedactor::from_request(&exec_req);
+            return match backend.exec_target(&a.target_id, exec_req).await {
+                Ok(mut r) => {
+                    redactor.redact_exec_response(&mut r);
+                    ToolResult::text(json!(r))
+                }
                 Err(e) => ToolResult::err(sanitize_exec_error(&e, &redactor)),
             };
         }
         "cp" => {
-            let a: CpArgs = match parse_args(args) {
+            let a: CpArgs = match parse_cp_args(args) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
@@ -488,13 +502,20 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                         folder: a.folder,
                         host_path: a.host_path,
                         guest_path: a.guest_path,
+                        recursive: a.recursive,
                         timeout_ms: a.timeout_ms,
                         wait_ms: a.wait_ms,
                     },
                 )
                 .await
             {
-                Ok(r) => ToolResult::text(json!(r)),
+                Ok(mut r) => {
+                    if let Err(e) = ruxn_api::validate_cp_response(&r) {
+                        return ToolResult::err(format!("transport error: {e}"));
+                    }
+                    ruxn_api::sanitize_cp_response(&mut r);
+                    ToolResult::text(json!(r))
+                }
                 Err(e) => ToolResult::err(sanitize_cp_error(&e)),
             };
         }
@@ -508,10 +529,313 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolResult
     serde_json::from_value(val).map_err(|e| ToolResult::err(format!("invalid arguments: {e}")))
 }
 
+/// Parses `ExecArgs` field-by-field with strictly static error messages so no argument value
+/// (including `stdin`, `stdin_base64`, `env`, or any malformed sibling field) can ever be echoed.
+fn parse_exec_args(args: Value) -> Result<ExecArgs, ToolResult> {
+    let val = if args.is_null() { json!({}) } else { args };
+    let Value::Object(mut obj) = val else {
+        return Err(ToolResult::err("invalid arguments: expected a JSON object"));
+    };
+
+    let target_id = match (obj.remove("target_id"), obj.remove("vm")) {
+        (Some(_), Some(_)) => {
+            return Err(ToolResult::err(
+                "invalid arguments: specify either target_id or vm, not both",
+            ));
+        }
+        (Some(Value::String(s)), None) | (None, Some(Value::String(s))) => s,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ToolResult::err(
+                "invalid arguments: target_id must be a string",
+            ));
+        }
+        (None, None) => {
+            return Err(ToolResult::err("invalid arguments: missing target_id"));
+        }
+    };
+
+    let command = match obj.remove("command") {
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: command must be a string",
+            ));
+        }
+        None => {
+            return Err(ToolResult::err("invalid arguments: missing command"));
+        }
+    };
+
+    let args_vec = match obj.remove("args") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s),
+                    _ => {
+                        return Err(ToolResult::err(
+                            "invalid arguments: args must be an array of strings",
+                        ));
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: args must be an array of strings",
+            ));
+        }
+    };
+
+    let cwd = match obj.remove("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => {
+            return Err(ToolResult::err("invalid arguments: cwd must be a string"));
+        }
+    };
+
+    let env = match obj.remove("env") {
+        None => BTreeMap::new(),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                match v {
+                    Value::String(s) => {
+                        out.insert(k, s);
+                    }
+                    _ => {
+                        return Err(ToolResult::err(
+                            "invalid arguments: env must be an object of strings",
+                        ));
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: env must be an object of strings",
+            ));
+        }
+    };
+
+    let admin = match obj.remove("admin") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: admin must be a boolean",
+            ));
+        }
+    };
+
+    let desktop = match obj.remove("desktop") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: desktop must be a boolean",
+            ));
+        }
+    };
+
+    let stdin = match obj.remove("stdin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => {
+            return Err(ToolResult::err("invalid arguments: stdin must be a string"));
+        }
+    };
+
+    let stdin_base64 = match obj.remove("stdin_base64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: stdin_base64 must be a string",
+            ));
+        }
+    };
+
+    let timeout_ms = match obj.remove("timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(ToolResult::err(
+                    "invalid arguments: timeout_ms must be a non-negative integer",
+                ));
+            }
+        },
+    };
+
+    let wait_ms = match obj.remove("wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(ToolResult::err(
+                    "invalid arguments: wait_ms must be a non-negative integer",
+                ));
+            }
+        },
+    };
+
+    Ok(ExecArgs {
+        target_id,
+        command,
+        args: args_vec,
+        cwd,
+        env,
+        admin,
+        desktop,
+        stdin,
+        stdin_base64,
+        timeout_ms,
+        wait_ms,
+    })
+}
+
+/// Parses `CpArgs` field-by-field with strictly static error messages so malformed argument
+/// values are never echoed back in MCP errors.
+fn parse_cp_args(args: Value) -> Result<CpArgs, ToolResult> {
+    let val = if args.is_null() { json!({}) } else { args };
+    let Value::Object(mut obj) = val else {
+        return Err(ToolResult::err("invalid arguments: expected a JSON object"));
+    };
+
+    let target_id = match (obj.remove("target_id"), obj.remove("vm")) {
+        (Some(_), Some(_)) => {
+            return Err(ToolResult::err(
+                "invalid arguments: specify either target_id or vm, not both",
+            ));
+        }
+        (Some(Value::String(s)), None) | (None, Some(Value::String(s))) => s,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ToolResult::err(
+                "invalid arguments: target_id must be a string",
+            ));
+        }
+        (None, None) => {
+            return Err(ToolResult::err("invalid arguments: missing target_id"));
+        }
+    };
+
+    let direction = match obj.remove("direction") {
+        Some(Value::String(s)) if s == "upload" => CpDirection::Upload,
+        Some(Value::String(s)) if s == "download" => CpDirection::Download,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: direction must be 'upload' or 'download'",
+            ));
+        }
+        None => {
+            return Err(ToolResult::err("invalid arguments: missing direction"));
+        }
+    };
+
+    let folder = match obj.remove("folder") {
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: folder must be a string",
+            ));
+        }
+        None => {
+            return Err(ToolResult::err("invalid arguments: missing folder"));
+        }
+    };
+
+    let host_path = match obj.remove("host_path") {
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: host_path must be a string",
+            ));
+        }
+        None => {
+            return Err(ToolResult::err("invalid arguments: missing host_path"));
+        }
+    };
+
+    let guest_path = match obj.remove("guest_path") {
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: guest_path must be a string",
+            ));
+        }
+        None => {
+            return Err(ToolResult::err("invalid arguments: missing guest_path"));
+        }
+    };
+
+    let recursive = match obj.remove("recursive") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: recursive must be a boolean",
+            ));
+        }
+    };
+
+    let timeout_ms = match obj.remove("timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => Some(v),
+            None => {
+                return Err(ToolResult::err(
+                    "invalid arguments: timeout_ms must be a non-negative integer",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: timeout_ms must be a non-negative integer",
+            ));
+        }
+    };
+
+    let wait_ms = match obj.remove("wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => Some(v),
+            None => {
+                return Err(ToolResult::err(
+                    "invalid arguments: wait_ms must be a non-negative integer",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(ToolResult::err(
+                "invalid arguments: wait_ms must be a non-negative integer",
+            ));
+        }
+    };
+
+    Ok(CpArgs {
+        target_id,
+        direction,
+        folder,
+        host_path,
+        guest_path,
+        recursive,
+        timeout_ms,
+        wait_ms,
+    })
+}
+
 pub(crate) fn sanitize_error(err: &BackendError) -> String {
     sanitize_exec_error(err, &ExecRedactor::empty())
 }
 
+/// Sanitizes `cp` backend errors so absolute/relative host paths from untrusted peers or custom
+/// backends cannot reach MCP clients while preserving clean non-path diagnostics and known static
+/// upgrade/validation messages.
 fn sanitize_cp_error(err: &BackendError) -> String {
     let (variant_prefix, inner, fallback) = match err {
         BackendError::NotSupported(m) => (
@@ -563,6 +887,9 @@ fn sanitize_exec_error(err: &BackendError, redactor: &ExecRedactor) -> String {
     scrub_env_api_key(&err.to_string())
 }
 
+/// Returns strictly canonical compile-time static messages whenever `stdin`, `stdin_base64`,
+/// or `env` was supplied on `exec`, so zero runtime bytes from backend errors, VM names, `env`,
+/// `RUXN_API_KEY`, or `stdin` can ever be echoed.
 fn sanitize_exec_sensitive_error(err: &BackendError) -> String {
     let (variant_prefix, inner) = match err {
         BackendError::NotSupported(m) => ("not supported", m.as_str()),
@@ -659,6 +986,46 @@ fn canonical_static_exec_error(inner: &str) -> Option<&'static str> {
     if inner.starts_with("exec request exceeds ") {
         return Some("exec request exceeds 65536 bytes");
     }
+    if inner.starts_with("exec stdin exceeds ") {
+        return Some("exec stdin exceeds 131072 bytes");
+    }
+    if inner.starts_with("mcp-agent request exceeds ") {
+        return Some("mcp-agent request exceeds 262144 bytes");
+    }
+    if inner.starts_with("mcp-agent response exceeded ") {
+        return Some("mcp-agent response exceeded size limit");
+    }
+    if inner.starts_with("mcp-agent timed out after ") {
+        return Some("mcp-agent timed out");
+    }
+    if inner.starts_with("unexpected HTTP redirect ") {
+        return Some("unexpected HTTP redirect; refusing to replay non-idempotent request");
+    }
+    if inner.starts_with("http response ") {
+        return Some("http response exceeded size limit");
+    }
+    if inner.starts_with("MCP exec is disabled for VM '") {
+        return Some("MCP exec is disabled for this VM; enable allow-mcp-exec on the VM");
+    }
+    if inner.starts_with("MCP admin exec is disabled for VM '") {
+        return Some("MCP admin exec is disabled for this VM; enable allow-mcp-admin on the VM");
+    }
+    if inner.starts_with("MCP control is disabled for VM '") {
+        return Some(
+            "MCP control is disabled for this VM; enable \"Allow MCP control\" in Guesthouse",
+        );
+    }
+    if inner.starts_with("target name '") && inner.ends_with("' is ambiguous; use its machine id") {
+        return Some("target name is ambiguous; use its machine id");
+    }
+    if inner.starts_with("target '") && inner.ends_with("' not found") {
+        return Some("target not found");
+    }
+    if inner.starts_with("target '")
+        && inner.ends_with("' is a physical/remote host without Guesthouse guest agent support")
+    {
+        return Some("target is a physical/remote host without Guesthouse guest agent support");
+    }
     None
 }
 
@@ -678,6 +1045,18 @@ mod tests {
                     "{description}"
                 );
                 let schema = &tool(name)["inputSchema"];
+                assert!(schema["properties"].get(field).is_some(), "{schema}");
+                assert!(!schema["required"].to_string().contains(field), "{schema}");
+            }
+        }
+        for (name, fields) in [
+            ("exec", &["stdin", "stdin_base64"][..]),
+            ("cp", &["recursive"]),
+        ] {
+            let description = tool(name)["description"].as_str().unwrap();
+            let schema = &tool(name)["inputSchema"];
+            for field in fields {
+                assert!(description.contains(field), "{name}: {description}");
                 assert!(schema["properties"].get(field).is_some(), "{schema}");
                 assert!(!schema["required"].to_string().contains(field), "{schema}");
             }

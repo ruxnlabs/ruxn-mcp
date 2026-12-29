@@ -374,11 +374,15 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "501":
           $ref: "#/components/responses/NotSupported"
+        "504":
+          $ref: "#/components/responses/Timeout"
   /v1/targets/{id}/cp:
     post:
-      summary: Copy a single file between an allowlisted host folder and the target
+      summary: Copy a file or (with recursive true) a directory between an allowlisted host folder and the target
       parameters:
         - $ref: "#/components/parameters/TargetId"
       requestBody:
@@ -400,8 +404,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "501":
           $ref: "#/components/responses/NotSupported"
+        "504":
+          $ref: "#/components/responses/Timeout"
   /v1/gpu-share:
     get:
       summary: Query GPU utilization and VRAM share across running VMs
@@ -439,8 +447,20 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ApiErrorBody"
+    Conflict:
+      description: Target MCP control disabled or target name ambiguous
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
     NotSupported:
       description: Feature not supported by this backend
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
+    Timeout:
+      description: Request timed out before completion
       content:
         application/json:
           schema:
@@ -454,6 +474,10 @@ components:
         features:
           type: array
           items: { type: string }
+          description: >-
+            Supported backend features (for example lifecycle, exec, exec_stdin, cp, cp_recursive).
+            Remote clients require exec_stdin before sending exec stdin fields and cp_recursive before
+            sending recursive cp requests so older servers cannot silently ignore them.
     DisplayInfo:
       type: object
       required: [width, height]
@@ -621,7 +645,10 @@ components:
       properties:
         name: { type: string }
         mode: { $ref: "#/components/schemas/McpFolderMode" }
-        hidden: { type: boolean, default: false }
+        hidden:
+          type: boolean
+          default: false
+          description: Whether files and directories whose names begin with '.' are allowed in this folder.
     ExecErrorKind:
       type: string
       enum:
@@ -654,6 +681,19 @@ components:
           description: >-
             Run it with the environment of the desktop session that the guest's user is signed in to, so that it can
             open windows, or fail with no_desktop_session. Cannot be combined with admin. On Windows every command has it.
+        stdin:
+          type: [string, "null"]
+          maxLength: 131072
+          description: >-
+            Optional UTF-8 text to pass to the command's stdin (enforced limit: 131,072 UTF-8 bytes / 128 KiB;
+            mutually exclusive with stdin_base64). Omitted or null leaves stdin closed (immediate EOF). Never pass host
+            file paths.
+        stdin_base64:
+          type: [string, "null"]
+          maxLength: 174764
+          description: >-
+            Optional strict RFC 4648 standard base64-encoded bytes to pass to the command's stdin (max 128 KiB
+            decoded; mutually exclusive with stdin). Use this for binary data or non-UTF-8 bytes.
         timeout_ms: { type: [integer, "null"], minimum: 1, maximum: 600000, default: 600000 }
         wait_ms:
           type: [integer, "null"]
@@ -686,8 +726,22 @@ components:
       properties:
         direction: { $ref: "#/components/schemas/CpDirection" }
         folder: { type: string, minLength: 1, maxLength: 64 }
-        host_path: { type: string, minLength: 1, maxLength: 4096 }
+        host_path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: >-
+            Path relative to the allowlisted folder (no leading/trailing '/', '..', '\\', NUL, or drive prefixes).
+            '.' is allowed only for recursive uploads (direction=upload, recursive=true) with a concrete guest_path
+            without a trailing '/' or '\\'.
         guest_path: { type: string, minLength: 1, maxLength: 4096 }
+        recursive:
+          type: boolean
+          default: false
+          description: >-
+            Copy a directory tree recursively (regular files and directories only; no symlinks, hardlinks, or special
+            files). Allowlist mode and hidden-entry policy apply across the entire tree. Recursive downloads never
+            overwrite an existing host_path.
         timeout_ms: { type: [integer, "null"], minimum: 1, maximum: 600000, default: 120000 }
         wait_ms:
           type: [integer, "null"]
@@ -704,6 +758,15 @@ components:
             - $ref: "#/components/schemas/ExecErrorKind"
             - type: "null"
         message: { type: [string, "null"] }
+        files:
+          type: [integer, "null"]
+          minimum: 0
+          description: Number of regular files copied (0 for an empty directory; omitted by older peers).
+        skipped:
+          type: array
+          items: { type: string }
+          default: []
+          description: Relative names of entries that were skipped, if any.
     ApiErrorBody:
       type: object
       required: [code, message]
