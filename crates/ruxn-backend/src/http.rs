@@ -873,6 +873,7 @@ impl Backend for HttpFleetBackend {
             backend_name: "http-fleet".into(),
             guesthouse_vm: None,
             remoteman_ctl: None,
+            lens_cli: None,
             remoteman_hosts: 0,
             guesthouse_machines: 0,
             endpoint: Some(self.base_url.clone()),

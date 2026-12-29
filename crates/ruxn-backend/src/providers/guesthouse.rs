@@ -1,8 +1,9 @@
-//! Guesthouse VM provider (standalone lifecycle on Linux + metadata discovery for auto-linking).
+//! Guesthouse VM provider (standalone lifecycle on Linux/macOS + metadata discovery for auto-linking).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use ruxn_api::{
@@ -10,6 +11,7 @@ use ruxn_api::{
     TargetState, validate_identifier,
 };
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::leases::default_folder;
@@ -77,37 +79,72 @@ impl GuesthouseProvider {
     }
 
     pub fn discover_metadata(&self) -> BTreeMap<String, GuesthouseMachineMeta> {
-        let mut map = BTreeMap::new();
-        let Some(dir) = &self.machines_dir else {
-            return map;
-        };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return map;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-                continue;
-            };
-            if let Some(meta) = read_machine_meta(&id, &path) {
-                map.insert(id, meta);
-            }
-        }
-        map
+        discover_metadata_in(self.machines_dir.as_deref())
     }
 
     pub async fn list_all_targets(&self) -> BackendResult<Vec<GuesthouseTargetEntry>> {
-        let meta_map = self.discover_metadata();
-        if let Some(bin) = &self.vm_bin {
-            if let Ok(json_out) = ask_cli(bin, &["list", "--json"]).await
-                && let Some(entries) = parse_list_json_output(&json_out, &meta_map)
-            {
-                return Ok(entries);
+        self.list_all_targets_opt_deadline(None).await
+    }
+
+    pub async fn list_all_targets_within(
+        &self,
+        deadline: std::time::Instant,
+    ) -> BackendResult<Vec<GuesthouseTargetEntry>> {
+        self.list_all_targets_opt_deadline(Some(deadline)).await
+    }
+
+    async fn list_all_targets_opt_deadline(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> BackendResult<Vec<GuesthouseTargetEntry>> {
+        let meta_map = match deadline {
+            Some(dl) => {
+                let remaining = remaining_until_deadline(dl)?;
+                let machines_dir = self.machines_dir.clone();
+                tokio::time::timeout(
+                    remaining,
+                    tokio::task::spawn_blocking(move || {
+                        discover_metadata_in(machines_dir.as_deref())
+                    }),
+                )
+                .await
+                .map_err(|_| {
+                    BackendError::Timeout("guesthouse metadata discovery timed out".into())
+                })?
+                .map_err(|_| {
+                    BackendError::Provider("guesthouse metadata discovery task failed".into())
+                })?
             }
-            let out = run_cli(bin, &["list"]).await?;
+            None => self.discover_metadata(),
+        };
+        if let Some(bin) = &self.vm_bin {
+            let json_res = match deadline {
+                Some(dl) => {
+                    let remaining = remaining_until_deadline(dl)?;
+                    ask_cli_bounded(remaining, bin, &["list", "--json"]).await
+                }
+                None => ask_cli(bin, &["list", "--json"]).await,
+            };
+            match json_res {
+                Ok(json_out) => {
+                    if let Some(entries) = parse_list_json_output(&json_out, &meta_map) {
+                        return Ok(entries);
+                    }
+                }
+                Err(failure) if failure.timed_out => {
+                    return Err(BackendError::Timeout("guesthouse-vm list timed out".into()));
+                }
+                Err(_) => {}
+            }
+            let out = match deadline {
+                Some(dl) => {
+                    let remaining = remaining_until_deadline(dl)?;
+                    ask_cli_bounded(remaining, bin, &["list"])
+                        .await
+                        .map_err(|failure| failure.into_error("list"))?
+                }
+                None => run_cli(bin, &["list"]).await?,
+            };
             let entries = parse_list_output(&out, &meta_map)
                 .into_iter()
                 .map(|(target, endpoint)| {
@@ -115,13 +152,17 @@ impl GuesthouseProvider {
                     let allow_mcp = meta.is_some_and(|m| m.allow_mcp);
                     let allow_mcp_exec = meta.is_some_and(|m| m.allow_mcp_exec);
                     let allow_mcp_admin = meta.is_some_and(|m| m.allow_mcp_admin);
+                    let allow_mcp_lens = meta.and_then(|m| m.allow_mcp_lens);
                     let mcp_folders = meta.map(|m| m.mcp_folders.clone()).unwrap_or_default();
+                    let lens_machine_id = (!target.id.is_empty()).then(|| target.id.clone());
                     GuesthouseTargetEntry {
                         target,
                         endpoint,
                         allow_mcp,
                         allow_mcp_exec,
                         allow_mcp_admin,
+                        allow_mcp_lens,
+                        lens_machine_id,
                         mcp_folders,
                         supports_local_screen: true,
                     }
@@ -130,7 +171,8 @@ impl GuesthouseProvider {
             return Ok(entries);
         }
 
-        // Metadata-only discovery (e.g. older Mac bundle without CLI): expose allowed VMs.
+        // Metadata-only discovery (e.g. older Mac bundle without CLI): include every machine so
+        // callers see locked VMs too (for ambiguity checks and closed-view blocking).
         let mut out = Vec::new();
         for meta in meta_map.into_values() {
             let endpoint = meta.remote_view_port.map(|port| DisplayEndpoint {
@@ -144,37 +186,38 @@ impl GuesthouseProvider {
                 relay_tls: None,
                 relay_tls_fp: None,
             });
-            if meta.allow_mcp || endpoint.is_some() {
-                let mut caps = Vec::new();
-                if endpoint.is_some() {
-                    caps.extend([
-                        "observe".into(),
-                        "input".into(),
-                        "resize".into(),
-                        "clipboard".into(),
-                        "stream_token".into(),
-                    ]);
-                }
-                out.push(GuesthouseTargetEntry {
-                    target: Target {
-                        id: meta.id,
-                        name: meta.name,
-                        kind: meta.kind,
-                        state: TargetState::Unknown,
-                        os: Some(kind_os(meta.kind).into()),
-                        display: None,
-                        capabilities: caps,
-                        mcp_folders: Vec::new(),
-                        gpu_share: None,
-                    },
-                    endpoint,
-                    allow_mcp: meta.allow_mcp,
-                    allow_mcp_exec: meta.allow_mcp_exec,
-                    allow_mcp_admin: meta.allow_mcp_admin,
-                    mcp_folders: meta.mcp_folders,
-                    supports_local_screen: false,
-                });
+            let mut caps = Vec::new();
+            if endpoint.is_some() {
+                caps.extend([
+                    "observe".into(),
+                    "input".into(),
+                    "resize".into(),
+                    "clipboard".into(),
+                    "stream_token".into(),
+                ]);
             }
+            let lens_machine_id = (!meta.id.is_empty()).then(|| meta.id.clone());
+            out.push(GuesthouseTargetEntry {
+                target: Target {
+                    id: meta.id,
+                    name: meta.name,
+                    kind: meta.kind,
+                    state: TargetState::Unknown,
+                    os: Some(kind_os(meta.kind).into()),
+                    display: None,
+                    capabilities: caps,
+                    mcp_folders: Vec::new(),
+                    gpu_share: None,
+                },
+                endpoint,
+                allow_mcp: meta.allow_mcp,
+                allow_mcp_exec: meta.allow_mcp_exec,
+                allow_mcp_admin: meta.allow_mcp_admin,
+                allow_mcp_lens: meta.allow_mcp_lens,
+                lens_machine_id,
+                mcp_folders: meta.mcp_folders,
+                supports_local_screen: false,
+            });
         }
         Ok(out)
     }
@@ -285,7 +328,7 @@ impl GuesthouseProvider {
     pub(crate) fn require_cli(&self) -> BackendResult<&Path> {
         self.vm_bin.as_deref().ok_or_else(|| {
             BackendError::NotSupported(
-                "guesthouse-vm CLI is not present on this host (lifecycle operations require Linux guesthouse-vm)".into(),
+                "guesthouse-vm CLI is not present on this host (lifecycle operations require Linux or macOS guesthouse-vm)".into(),
             )
         })
     }
@@ -299,6 +342,7 @@ pub(crate) struct CliFailure {
     said: String,
     /// Its JSON answer, if it gave one.
     json: Option<FailedJson>,
+    timed_out: bool,
 }
 
 #[derive(Deserialize)]
@@ -343,6 +387,10 @@ impl CliFailure {
     }
 
     fn into_error(self, verb: &str) -> BackendError {
+        if self.timed_out {
+            self.log(verb);
+            return BackendError::Timeout(format!("guesthouse-vm {verb} timed out"));
+        }
         self.log(verb);
         let hint = match verb {
             "start" => {
@@ -385,11 +433,122 @@ pub(crate) async fn ask_cli_within(
     answer_of(bin, output)
 }
 
+/// Runs `guesthouse-vm` with a hard timeout, bounded stdout/stderr, `kill_on_drop`, and reaping.
+async fn ask_cli_bounded(limit: Duration, bin: &Path, args: &[&str]) -> Result<String, CliFailure> {
+    const MAX_LIST_STDOUT: usize = 4 * 1024 * 1024;
+    const MAX_LIST_STDERR: usize = 16 * 1024;
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| CliFailure {
+            code: None,
+            said: format!("run {}: {e}", bin.display()),
+            json: None,
+            timed_out: false,
+        })?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(CliFailure {
+            code: None,
+            said: "missing stdout".into(),
+            json: None,
+            timed_out: false,
+        });
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(CliFailure {
+            code: None,
+            said: "missing stderr".into(),
+            json: None,
+            timed_out: false,
+        });
+    };
+
+    let read_out = async move {
+        let mut buf = Vec::new();
+        let mut scratch = [0u8; 8192];
+        loop {
+            let n = stdout.read(&mut scratch).await?;
+            if n == 0 {
+                return Ok::<Vec<u8>, std::io::Error>(buf);
+            }
+            if buf.len().saturating_add(n) > MAX_LIST_STDOUT {
+                return Err(std::io::Error::other("guesthouse-vm output exceeded limit"));
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+    };
+    let read_err = async move {
+        let mut buf = Vec::new();
+        let mut scratch = [0u8; 4096];
+        loop {
+            match stderr.read(&mut scratch).await {
+                Ok(0) | Err(_) => return buf,
+                Ok(n) => {
+                    let rem = MAX_LIST_STDERR.saturating_sub(buf.len());
+                    if rem > 0 {
+                        buf.extend_from_slice(&scratch[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+    };
+
+    let res = tokio::time::timeout(limit, async {
+        let (out_res, err_buf, status_res) = tokio::join!(read_out, read_err, child.wait());
+        (out_res, err_buf, status_res)
+    })
+    .await;
+
+    let (out_res, err_buf, status_res) = match res {
+        Ok(triple) => triple,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(CliFailure {
+                code: None,
+                said: format!("run {} timed out", bin.display()),
+                json: None,
+                timed_out: true,
+            });
+        }
+    };
+    let status = status_res.map_err(|e| CliFailure {
+        code: None,
+        said: format!("wait {}: {e}", bin.display()),
+        json: None,
+        timed_out: false,
+    })?;
+    let stdout_bytes = out_res.map_err(|e| CliFailure {
+        code: status.code(),
+        said: format!("read {}: {e}", bin.display()),
+        json: None,
+        timed_out: false,
+    })?;
+    answer_of(
+        bin,
+        Ok(Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: err_buf,
+        }),
+    )
+}
+
 fn answer_of(bin: &Path, output: std::io::Result<Output>) -> Result<String, CliFailure> {
     let output = output.map_err(|e| CliFailure {
         code: None,
         said: format!("run {}: {e}", bin.display()),
         json: None,
+        timed_out: e.kind() == std::io::ErrorKind::TimedOut,
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if output.status.success() {
@@ -405,6 +564,7 @@ fn answer_of(bin: &Path, output: std::io::Result<Output>) -> Result<String, CliF
         code: output.status.code(),
         said: said.to_owned(),
         json: serde_json::from_str(stdout.trim()).ok(),
+        timed_out: false,
     })
 }
 
@@ -415,43 +575,209 @@ async fn run_cli(bin: &Path, args: &[&str]) -> BackendResult<String> {
         .map_err(|failure| failure.into_error(verb))
 }
 
+fn remaining_until_deadline(deadline: std::time::Instant) -> BackendResult<Duration> {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err(BackendError::Timeout("guesthouse lookup timed out".into()));
+    }
+    Ok(deadline - now)
+}
+
+fn discover_metadata_in(dir: Option<&Path>) -> BTreeMap<String, GuesthouseMachineMeta> {
+    let mut map = BTreeMap::new();
+    let Some(dir) = dir else {
+        return map;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if let Some(meta) = read_machine_meta(&id, &path) {
+            map.insert(id, meta);
+        }
+    }
+    map
+}
+
 pub fn discover_guesthouse_vm() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GUESTHOUSE_VM_BIN").filter(|v| !v.is_empty()) {
+    discover_guesthouse_helper("guesthouse-vm", "GUESTHOUSE_VM_BIN")
+}
+
+fn discover_guesthouse_helper(name: &str, env_var: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
         let path = PathBuf::from(p);
         if is_executable_file(&path) {
             return Some(path);
         }
+        tracing::warn!(
+            "{env_var}={} does not point to an executable regular file; falling back to default discovery",
+            path.display()
+        );
     }
-    if let Some(found) = discover_bundled_binary("guesthouse-vm") {
+    if let Some(found) = discover_bundled_binary(name) {
         return Some(found);
     }
-    if let Some(found) = which_in_path("guesthouse-vm") {
+    if let Some(found) = which_in_path(name) {
         return Some(found);
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
-    let candidate = home.join(".local/lib/guesthouse/current/guesthouse-vm");
+    let candidate = home.join(".local/lib/guesthouse/current").join(name);
     is_executable_file(&candidate).then_some(candidate)
 }
 
 fn default_machines_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("GUESTHOUSE_MACHINES_DIR").filter(|v| !v.is_empty()) {
+    machines_dir_from_env(
+        std::env::var_os("GUESTHOUSE_MACHINES_DIR"),
+        std::env::var_os("GUESTHOUSE_MACHINES"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        std::env::var_os("XDG_DATA_HOME"),
+    )
+}
+
+pub(crate) fn machines_dir_from_env(
+    machines_dir: Option<OsString>,
+    legacy_machines: Option<OsString>,
+    home: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(d) = machines_dir.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
+    if let Some(d) = legacy_machines.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    let home = home.map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
     {
+        let _ = xdg_data_home;
         Some(home.join("Library/Application Support/Guesthouse/Machines"))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
             Some(PathBuf::from(xdg).join("guesthouse/machines"))
         } else {
             Some(home.join(".local/share/guesthouse/machines"))
         }
+    }
+}
+
+pub fn default_run_dir() -> Option<PathBuf> {
+    run_dir_from_env(
+        std::env::var_os("GUESTHOUSE_RUN_DIR"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+pub(crate) fn run_dir_from_env(
+    explicit_run_dir: Option<OsString>,
+    home: Option<OsString>,
+    xdg_runtime_dir: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(d) = explicit_run_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        Some(PathBuf::from(xdg).join("guesthouse"))
+    } else {
+        let home = home.map(PathBuf::from)?;
+        Some(home.join(".local/state/guesthouse/run"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machines_dir_prefers_explicit_then_legacy_env_then_default() {
+        assert_eq!(
+            machines_dir_from_env(
+                Some(OsString::from("/explicit")),
+                Some(OsString::from("/legacy")),
+                Some(OsString::from("/home/u")),
+                None,
+            ),
+            Some(PathBuf::from("/explicit"))
+        );
+        assert_eq!(
+            machines_dir_from_env(
+                Some(OsString::new()),
+                Some(OsString::from("/legacy")),
+                Some(OsString::from("/home/u")),
+                None,
+            ),
+            Some(PathBuf::from("/legacy"))
+        );
+        assert_eq!(
+            machines_dir_from_env(None, Some(OsString::from("/legacy")), None, None),
+            Some(PathBuf::from("/legacy"))
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                machines_dir_from_env(
+                    None,
+                    None,
+                    Some(OsString::from("/Users/u")),
+                    Some(OsString::from("/xdg")),
+                ),
+                Some(PathBuf::from(
+                    "/Users/u/Library/Application Support/Guesthouse/Machines"
+                ))
+            );
+            assert_eq!(
+                machines_dir_from_env(None, None, Some(OsString::from("/Users/u")), None),
+                Some(PathBuf::from(
+                    "/Users/u/Library/Application Support/Guesthouse/Machines"
+                ))
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                machines_dir_from_env(
+                    None,
+                    None,
+                    Some(OsString::from("/home/u")),
+                    Some(OsString::from("/xdg")),
+                ),
+                Some(PathBuf::from("/xdg/guesthouse/machines"))
+            );
+            assert_eq!(
+                machines_dir_from_env(None, None, Some(OsString::from("/home/u")), None),
+                Some(PathBuf::from("/home/u/.local/share/guesthouse/machines"))
+            );
+        }
+    }
+
+    #[test]
+    fn run_dir_prefers_explicit_env_then_platform_default() {
+        assert_eq!(
+            run_dir_from_env(
+                Some(OsString::from("/custom/run")),
+                Some(OsString::from("/Users/u")),
+                Some(OsString::from("/run/user/1000")),
+            ),
+            Some(PathBuf::from("/custom/run"))
+        );
+        assert_eq!(
+            run_dir_from_env(
+                None,
+                Some(OsString::from("/home/u")),
+                Some(OsString::from("/run/user/1000")),
+            ),
+            Some(PathBuf::from("/run/user/1000/guesthouse"))
+        );
     }
 }

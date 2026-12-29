@@ -2,16 +2,18 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ruxn_api::{
     CAPABILITY_CP_RECURSIVE, CAPABILITY_EXEC_STDIN, CapabilitiesResponse, ClipboardRequest,
     CpDirection, CpRequest, CpResponse, CreateSnapshotRequest, CreateTargetRequest, ExecRequest,
-    ExecResponse, GpuShareResponse, InputRequest, InputResponse, PowerAction, PowerResponse,
+    ExecResponse, GpuShareResponse, InputRequest, InputResponse, LensReportRequest,
+    LensReportResponse, LensTimelineRequest, LensTimelineResponse, PowerAction, PowerResponse,
     ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest,
     StreamTokenResponse, Target, validate_clipboard_request, validate_cp_request,
-    validate_exec_request, validate_identifier, validate_input_request, validate_resize_request,
+    validate_exec_request, validate_identifier, validate_input_request,
+    validate_lens_report_request, validate_lens_timeline_request, validate_resize_request,
     validate_screenshot_params, validate_snapshot_request, validate_step_request,
 };
 use tokio::sync::Mutex;
@@ -29,6 +31,7 @@ use crate::providers::guesthouse_windows::{
     WindowsGuesthouseProvider, enrich_windows_endpoint, lan_address,
 };
 use crate::providers::handoff::hand_off;
+use crate::providers::lens::{LensProvider, PreparedLensQuery, remaining_until};
 use crate::providers::pairing::Pairing;
 use crate::providers::remoteman::RemotemanProvider;
 use crate::shot_space::ShotSpaces;
@@ -51,6 +54,7 @@ pub struct LocalBackend {
     guesthouse: GuesthouseProvider,
     guesthouse_win: WindowsGuesthouseProvider,
     remoteman: RemotemanProvider,
+    lens: LensProvider,
     local_pool: Arc<LocalScreenPool>,
     pool: Arc<TransportPool>,
     shots: ShotSpaces,
@@ -107,6 +111,7 @@ impl LocalBackend {
             guesthouse,
             guesthouse_win,
             remoteman,
+            lens: LensProvider::discover(),
             local_pool: Arc::new(LocalScreenPool::new()),
             pool: Arc::new(TransportPool::new(ctl_bin)),
             shots: ShotSpaces::default(),
@@ -124,6 +129,11 @@ impl LocalBackend {
             );
         }
         backend
+    }
+
+    pub fn with_lens_provider(mut self, lens: LensProvider) -> Self {
+        self.lens = lens;
+        self
     }
 
     async fn ensure_reaper(&self) {
@@ -149,6 +159,28 @@ impl LocalBackend {
             return Ok((entries, true));
         }
         Ok((self.guesthouse.list_all_targets().await?, false))
+    }
+
+    async fn gather_guesthouse_vms_within(
+        &self,
+        deadline: Instant,
+    ) -> BackendResult<(Vec<GuesthouseTargetEntry>, bool)> {
+        let win_remaining = remaining_until(deadline)?;
+        let win_entries =
+            tokio::time::timeout(win_remaining, self.guesthouse_win.list_all_targets())
+                .await
+                .ok()
+                .and_then(Result::ok);
+        if let Some(entries) = win_entries {
+            return Ok((entries, true));
+        }
+        // Re-check remaining deadline before falling back so Windows pipe wait and CLI
+        // discovery share one overall timeout budget.
+        let _ = remaining_until(deadline)?;
+        Ok((
+            self.guesthouse.list_all_targets_within(deadline).await?,
+            false,
+        ))
     }
 
     async fn resolve_guesthouse_entry(&self, id: &str) -> BackendResult<Resolved> {
@@ -277,7 +309,10 @@ impl LocalBackend {
         Ok((target, self.pool.get_or_create(id, endpoint).await?))
     }
 
-    async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<(String, bool)> {
+    /// Resolves `id` to `(canonical_target_id, provider_handle, via_windows)`.
+    /// On Windows, control pipe operations address machines by `target.name`, even when `target.id`
+    /// carries a stable machine UUID.
+    async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<(String, String, bool)> {
         validate_identifier("target", id)?;
         let Resolved {
             entry, via_windows, ..
@@ -286,7 +321,12 @@ impl LocalBackend {
             if !entry.allow_mcp {
                 return Err(mcp_disabled_error(id));
             }
-            return Ok((entry.target.id, via_windows));
+            let handle = if via_windows {
+                entry.target.name.clone()
+            } else {
+                entry.target.id.clone()
+            };
+            return Ok((entry.target.id, handle, via_windows));
         }
         if self
             .remoteman
@@ -334,6 +374,52 @@ impl LocalBackend {
         }
         Err(BackendError::NotFound(format!("target '{id}' not found")))
     }
+
+    async fn resolve_lens_target_within(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> BackendResult<(GuesthouseTargetEntry, Vec<GuesthouseTargetEntry>)> {
+        let (all_entries, _) = self.gather_guesthouse_vms_within(deadline).await?;
+        let selected = select_guesthouse_entry(all_entries.clone(), id)?;
+        if let Some(entry) = selected {
+            if !entry.allow_mcp {
+                return Err(mcp_disabled_error(id));
+            }
+            return Ok((entry, all_entries));
+        }
+        if self
+            .remoteman
+            .list_hosts()
+            .iter()
+            .any(|h| h.id == id || h.name == id || h.addr == id)
+        {
+            return Err(BackendError::NotSupported(format!(
+                "target '{id}' is a physical/remote host without Lens support"
+            )));
+        }
+        Err(BackendError::NotFound(format!("target '{id}' not found")))
+    }
+
+    /// Post-execution check ensuring `id` still resolves to the exact same authorized VM, Lens
+    /// store (`config.json`), run (`run.json`), `events.jsonl` inode, and symlink-free `artifacts/`
+    /// tree after the CLI finishes.
+    async fn verify_lens_unchanged_within(
+        &self,
+        id: &str,
+        prepared: &PreparedLensQuery,
+        deadline: Instant,
+    ) -> BackendResult<()> {
+        let (entry, all_entries) = self.resolve_lens_target_within(id, deadline).await?;
+        if entry.lens_machine_id.as_deref() != Some(prepared.store.machine_id.as_str()) {
+            return Err(BackendError::Conflict(format!(
+                "target '{id}' changed to a different VM during the Lens query"
+            )));
+        }
+        self.lens
+            .verify_prepared_unchanged(id, &entry, &all_entries, prepared, deadline)
+            .await
+    }
 }
 
 /// The remote views of the machines that are off limits. Paired with remoteman, or written down in
@@ -358,12 +444,12 @@ impl Backend for LocalBackend {
                 "lifecycle".to_owned(),
                 "throwaway".to_owned(),
                 "snapshots".to_owned(),
-                "gpu_share".to_owned(),
                 "observe".to_owned(),
                 "input".to_owned(),
                 "resize".to_owned(),
                 "clipboard".to_owned(),
                 "stream_token".to_owned(),
+                "gpu_share".to_owned(),
             ]);
         }
         if self.guesthouse.has_lifecycle() {
@@ -373,6 +459,10 @@ impl Backend for LocalBackend {
                 "cp".to_owned(),
                 CAPABILITY_CP_RECURSIVE.to_owned(),
             ]);
+        }
+        if self.lens.has_cli() {
+            push_cap(&mut features, "lens_timeline");
+            push_cap(&mut features, "lens_report");
         }
         if self.pool.ctl_bin().is_some() {
             for cap in ["observe", "input", "resize", "clipboard", "stream_token"] {
@@ -392,8 +482,10 @@ impl Backend for LocalBackend {
         let has_ctl = self.pool.ctl_bin().is_some();
         let has_agent_cli = self.guesthouse.has_lifecycle();
         let (entries, via_windows) = self.gather_guesthouse_vms().await?;
+        let all_entries = entries.clone();
         let closed = closed_views(&entries);
         for entry in entries.into_iter().filter(|e| e.allow_mcp) {
+            let lens_enabled = self.lens.is_enabled_for_target(&entry, &all_entries);
             let mut vm = entry.target;
             if entry.supports_local_screen || (entry.endpoint.is_some() && has_ctl) {
                 for cap in ["observe", "input", "resize", "clipboard"] {
@@ -421,6 +513,10 @@ impl Backend for LocalBackend {
                 vm.mcp_folders = entry.mcp_folders;
             } else {
                 vm.mcp_folders.clear();
+            }
+            if lens_enabled {
+                push_cap(&mut vm.capabilities, "lens_timeline");
+                push_cap(&mut vm.capabilities, "lens_report");
             }
             targets.push(vm);
         }
@@ -460,27 +556,31 @@ impl Backend for LocalBackend {
     }
 
     async fn power_target(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (vm_id, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         if matches!(action, PowerAction::Stop | PowerAction::Off) {
             self.shots.forget(id).await;
             self.local_pool.evict(id).await;
             self.local_pool.evict(&vm_id).await;
+            self.local_pool.evict(&handle).await;
             self.pool.evict(id).await;
             self.pool.evict(&vm_id).await;
+            self.pool.evict(&handle).await;
         }
         if via_windows {
-            self.guesthouse_win.power(&vm_id, action).await
+            let mut resp = self.guesthouse_win.power(&handle, action).await?;
+            resp.target_id = vm_id;
+            Ok(resp)
         } else {
-            self.guesthouse.power(&vm_id, action).await
+            self.guesthouse.power(&handle, action).await
         }
     }
 
     async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (_, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         if via_windows {
-            self.guesthouse_win.list_snapshots(&vm_id).await
+            self.guesthouse_win.list_snapshots(&handle).await
         } else {
-            self.guesthouse.list_snapshots(&vm_id).await
+            self.guesthouse.list_snapshots(&handle).await
         }
     }
 
@@ -490,34 +590,38 @@ impl Backend for LocalBackend {
         req: CreateSnapshotRequest,
     ) -> BackendResult<SnapshotInfo> {
         validate_snapshot_request(&req)?;
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (_, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         if via_windows {
-            self.guesthouse_win.create_snapshot(&vm_id, &req).await
+            self.guesthouse_win.create_snapshot(&handle, &req).await
         } else {
-            self.guesthouse.create_snapshot(&vm_id, &req).await
+            self.guesthouse.create_snapshot(&handle, &req).await
         }
     }
 
     async fn restore_snapshot(&self, id: &str, snapshot: &str) -> BackendResult<()> {
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (_, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         if via_windows {
-            self.guesthouse_win.restore_snapshot(&vm_id, snapshot).await
+            self.guesthouse_win
+                .restore_snapshot(&handle, snapshot)
+                .await
         } else {
-            self.guesthouse.restore_snapshot(&vm_id, snapshot).await
+            self.guesthouse.restore_snapshot(&handle, snapshot).await
         }
     }
 
     async fn delete_target(&self, id: &str) -> BackendResult<()> {
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (vm_id, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         self.local_pool.evict(id).await;
         self.local_pool.evict(&vm_id).await;
+        self.local_pool.evict(&handle).await;
         self.pool.evict(id).await;
         self.pool.evict(&vm_id).await;
+        self.pool.evict(&handle).await;
         if via_windows {
-            return self.guesthouse_win.delete_target(&vm_id).await;
+            return self.guesthouse_win.delete_target(&handle).await;
         }
         // If it is a copy whose time runs, its lease goes with it, and it is forgotten once that is up.
-        self.guesthouse.delete_target(&vm_id).await
+        self.guesthouse.delete_target(&handle).await
     }
 
     async fn screenshot(
@@ -681,14 +785,71 @@ impl Backend for LocalBackend {
         .await
     }
 
+    async fn lens_timeline(
+        &self,
+        id: &str,
+        req: LensTimelineRequest,
+    ) -> BackendResult<LensTimelineResponse> {
+        validate_identifier("target", id)?;
+        validate_lens_timeline_request(&req)?;
+        let deadline = Instant::now() + self.lens.timeout;
+        let (entry, all_entries) = self.resolve_lens_target_within(id, deadline).await?;
+        let prepared = self
+            .lens
+            .prepare_query(
+                id,
+                &entry,
+                &all_entries,
+                req.run_id.as_deref(),
+                None,
+                deadline,
+            )
+            .await?;
+        let resp = self
+            .lens
+            .execute_timeline(&prepared, &req, deadline)
+            .await?;
+        self.verify_lens_unchanged_within(id, &prepared, deadline)
+            .await?;
+        drop(prepared);
+        Ok(resp)
+    }
+
+    async fn lens_report(
+        &self,
+        id: &str,
+        req: LensReportRequest,
+    ) -> BackendResult<LensReportResponse> {
+        validate_identifier("target", id)?;
+        validate_lens_report_request(&req)?;
+        let deadline = Instant::now() + self.lens.timeout;
+        let (entry, all_entries) = self.resolve_lens_target_within(id, deadline).await?;
+        let prepared = self
+            .lens
+            .prepare_query(
+                id,
+                &entry,
+                &all_entries,
+                req.run_id.as_deref(),
+                Some(&req.event_id),
+                deadline,
+            )
+            .await?;
+        let resp = self.lens.execute_report(&prepared, &req, deadline).await?;
+        self.verify_lens_unchanged_within(id, &prepared, deadline)
+            .await?;
+        drop(prepared);
+        Ok(resp)
+    }
+
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
         // By its id: guesthouse-vm would take a name for the machine that has it as its id.
-        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        let (vm_id, handle, via_windows) = self.resolve_guesthouse_id(id).await?;
         self.resolve_display(&vm_id, false).await?;
         if via_windows {
-            Pairing::open_windows(self.guesthouse_win.clone(), vm_id, seconds).await
+            Pairing::open_windows(self.guesthouse_win.clone(), handle, seconds).await
         } else {
-            Pairing::open(self.guesthouse.vm_bin.as_deref(), &vm_id, seconds).await
+            Pairing::open(self.guesthouse.vm_bin.as_deref(), &handle, seconds).await
         }
     }
 
@@ -716,6 +877,7 @@ impl Backend for LocalBackend {
             backend_name: "local".into(),
             guesthouse_vm,
             remoteman_ctl: self.pool.ctl_bin().map(|p| p.display().to_string()),
+            lens_cli: self.lens.cli_bin.as_ref().map(|p| p.display().to_string()),
             remoteman_hosts,
             guesthouse_machines,
             endpoint: None,
