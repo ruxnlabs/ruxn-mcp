@@ -24,7 +24,9 @@ use ruxn_api::{
 use tokio::sync::Mutex;
 
 use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
-use crate::transport::{discover_bundled_binary, is_executable_file, which_in_path};
+use crate::transport::{
+    discover_app_helper, discover_bundled_binary, is_executable_file, which_in_path,
+};
 use crate::{BackendError, BackendResult};
 
 use self::cli::run_lens_cli;
@@ -502,11 +504,32 @@ impl LensProvider {
     }
 }
 
+pub(super) fn strip_macos_data_volume_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/System/Volumes/Data")?;
+    if rest.starts_with('/') && rest.len() > 1 {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 pub(super) fn push_sensitive_path_variants(out: &mut Vec<String>, path: &Path) {
     let mut push_one = |candidate: &str| {
         let trimmed = candidate.trim().trim_end_matches(['/', '\\']);
         if trimmed.len() >= 3 {
             out.push(trimmed.to_owned());
+        }
+        if let Some(stripped) = strip_macos_data_volume_prefix(trimmed)
+            && stripped.len() >= 3
+        {
+            out.push(stripped.to_owned());
+        }
+        #[cfg(target_os = "macos")]
+        if trimmed.starts_with('/')
+            && !trimmed.starts_with("/System/Volumes/Data/")
+            && trimmed != "/System/Volumes/Data"
+        {
+            out.push(format!("/System/Volumes/Data{trimmed}"));
         }
     };
     let raw = path.to_string_lossy();
@@ -576,6 +599,7 @@ pub fn discover_lens_cli() -> Option<PathBuf> {
         std::env::var_os("GUESTHOUSE_LENS_BIN"),
         || discover_bundled_binary("lens"),
         || which_in_path("lens"),
+        || discover_app_helper("lens"),
         std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
     )
 }
@@ -585,6 +609,7 @@ pub(crate) fn discover_lens_cli_with(
     guesthouse_lens_bin: Option<OsString>,
     bundled: impl FnOnce() -> Option<PathBuf>,
     in_path: impl FnOnce() -> Option<PathBuf>,
+    app_helper: impl FnOnce() -> Option<PathBuf>,
     home: Option<OsString>,
 ) -> Option<PathBuf> {
     for (env_var, raw) in [
@@ -606,6 +631,9 @@ pub(crate) fn discover_lens_cli_with(
         return Some(found);
     }
     if let Some(found) = in_path() {
+        return Some(found);
+    }
+    if let Some(found) = app_helper() {
         return Some(found);
     }
     let home = home.filter(|v| !v.is_empty()).map(PathBuf::from)?;
@@ -639,9 +667,18 @@ pub(crate) fn lens_store_dir_from_env(
     if let Some(d) = guesthouse_lens_dir.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("guesthouse/lens"));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = xdg_state_home;
+        let home = home.filter(|v| !v.is_empty()).map(PathBuf::from)?;
+        Some(home.join("Library/Application Support/Guesthouse/Lens"))
     }
-    let home = home.filter(|v| !v.is_empty()).map(PathBuf::from)?;
-    Some(home.join(".local/state/guesthouse/lens"))
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("guesthouse/lens"));
+        }
+        let home = home.filter(|v| !v.is_empty()).map(PathBuf::from)?;
+        Some(home.join(".local/state/guesthouse/lens"))
+    }
 }

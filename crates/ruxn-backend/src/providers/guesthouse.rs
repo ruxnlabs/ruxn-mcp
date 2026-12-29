@@ -18,13 +18,15 @@ use crate::leases::default_folder;
 use crate::providers::guesthouse_agent::{
     DEFAULT_CANCEL_GRACE, DEFAULT_OUTER_GRACE, DEFAULT_UPLOAD_CANCEL_GRACE,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::providers::guesthouse_parse::parse_share_output;
 use crate::providers::guesthouse_parse::{
     GuesthouseMachineMeta, GuesthouseTargetEntry, kind_os, parse_list_json_output,
-    parse_list_output, parse_share_output, parse_snapshots_json_output, parse_snapshots_output,
-    read_machine_meta,
+    parse_list_output, parse_snapshots_json_output, parse_snapshots_output, read_machine_meta,
 };
 use crate::transport::{
-    DisplayEndpoint, discover_bundled_binary, is_executable_file, which_in_path,
+    DisplayEndpoint, discover_app_helper, discover_bundled_binary, is_executable_file,
+    which_in_path,
 };
 use crate::{BackendError, BackendResult};
 
@@ -320,9 +322,18 @@ impl GuesthouseProvider {
     }
 
     pub async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
-        let bin = self.require_cli()?;
-        let out = run_cli(bin, &["share"]).await?;
-        Ok(parse_share_output(&out, &self.list_all_targets().await?))
+        #[cfg(target_os = "macos")]
+        {
+            Err(BackendError::NotSupported(
+                "gpu_share is not supported on macOS hosts".into(),
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bin = self.require_cli()?;
+            let out = run_cli(bin, &["share"]).await?;
+            Ok(parse_share_output(&out, &self.list_all_targets().await?))
+        }
     }
 
     pub(crate) fn require_cli(&self) -> BackendResult<&Path> {
@@ -627,6 +638,9 @@ fn discover_guesthouse_helper(name: &str, env_var: &str) -> Option<PathBuf> {
     if let Some(found) = which_in_path(name) {
         return Some(found);
     }
+    if let Some(found) = discover_app_helper(name) {
+        return Some(found);
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
@@ -652,9 +666,12 @@ pub(crate) fn machines_dir_from_env(
     if let Some(d) = machines_dir.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
+    #[cfg(not(target_os = "macos"))]
     if let Some(d) = legacy_machines.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
+    #[cfg(target_os = "macos")]
+    let _ = legacy_machines;
     let home = home.map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
     {
@@ -671,6 +688,7 @@ pub(crate) fn machines_dir_from_env(
     }
 }
 
+/// Default per-VM runtime directory (`~/Library/Application Support/Guesthouse/Run` on macOS).
 pub fn default_run_dir() -> Option<PathBuf> {
     run_dir_from_env(
         std::env::var_os("GUESTHOUSE_RUN_DIR"),
@@ -687,11 +705,20 @@ pub(crate) fn run_dir_from_env(
     if let Some(d) = explicit_run_dir.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
-    if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
-        Some(PathBuf::from(xdg).join("guesthouse"))
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = xdg_runtime_dir;
         let home = home.map(PathBuf::from)?;
-        Some(home.join(".local/state/guesthouse/run"))
+        Some(home.join("Library/Application Support/Guesthouse/Run"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+            Some(PathBuf::from(xdg).join("guesthouse"))
+        } else {
+            let home = home.map(PathBuf::from)?;
+            Some(home.join(".local/state/guesthouse/run"))
+        }
     }
 }
 
@@ -710,41 +737,47 @@ mod tests {
             ),
             Some(PathBuf::from("/explicit"))
         );
-        assert_eq!(
-            machines_dir_from_env(
-                Some(OsString::new()),
-                Some(OsString::from("/legacy")),
-                Some(OsString::from("/home/u")),
-                None,
-            ),
-            Some(PathBuf::from("/legacy"))
-        );
-        assert_eq!(
-            machines_dir_from_env(None, Some(OsString::from("/legacy")), None, None),
-            Some(PathBuf::from("/legacy"))
-        );
         #[cfg(target_os = "macos")]
         {
+            // Release macOS guesthouse-vm ignores GUESTHOUSE_MACHINES, so ruxn-mcp must ignore it too
+            // to avoid reading consent metadata from a mismatched machine directory.
             assert_eq!(
                 machines_dir_from_env(
+                    Some(OsString::new()),
+                    Some(OsString::from("/legacy")),
+                    Some(OsString::from("/home/u")),
                     None,
-                    None,
-                    Some(OsString::from("/Users/u")),
-                    Some(OsString::from("/xdg")),
                 ),
                 Some(PathBuf::from(
-                    "/Users/u/Library/Application Support/Guesthouse/Machines"
+                    "/home/u/Library/Application Support/Guesthouse/Machines"
                 ))
             );
             assert_eq!(
-                machines_dir_from_env(None, None, Some(OsString::from("/Users/u")), None),
+                machines_dir_from_env(None, Some(OsString::from("/legacy")), None, None),
+                None
+            );
+            assert_eq!(
+                machines_dir_from_env(None, None, Some(OsString::from("/home/u")), None),
                 Some(PathBuf::from(
-                    "/Users/u/Library/Application Support/Guesthouse/Machines"
+                    "/home/u/Library/Application Support/Guesthouse/Machines"
                 ))
             );
         }
         #[cfg(not(target_os = "macos"))]
         {
+            assert_eq!(
+                machines_dir_from_env(
+                    Some(OsString::new()),
+                    Some(OsString::from("/legacy")),
+                    Some(OsString::from("/home/u")),
+                    None,
+                ),
+                Some(PathBuf::from("/legacy"))
+            );
+            assert_eq!(
+                machines_dir_from_env(None, Some(OsString::from("/legacy")), None, None),
+                Some(PathBuf::from("/legacy"))
+            );
             assert_eq!(
                 machines_dir_from_env(
                     None,
@@ -771,6 +804,14 @@ mod tests {
             ),
             Some(PathBuf::from("/custom/run"))
         );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            run_dir_from_env(None, Some(OsString::from("/Users/u")), None),
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/Guesthouse/Run"
+            ))
+        );
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             run_dir_from_env(
                 None,

@@ -595,7 +595,12 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 
 pub(crate) fn discover_bundled_binary(base: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+    discover_bundled_binary_from(&exe, base)
+}
+
+pub(crate) fn discover_bundled_binary_from(exe: &Path, base: &str) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let dir = resolved.parent()?;
     let file = bin_name(base);
     let sibling = dir.join(&file);
     if is_executable_file(&sibling) {
@@ -608,6 +613,47 @@ pub(crate) fn discover_bundled_binary(base: &str) -> Option<PathBuf> {
         && is_executable_file(&helpers)
     {
         return Some(helpers);
+    }
+    None
+}
+
+/// Probes macOS `Guesthouse.app/Contents/Helpers/<base>` in `/Applications` then `~/Applications`.
+/// Returns `None` on non-macOS targets.
+pub(crate) fn discover_app_helper(base: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let user_helpers = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Applications/Guesthouse.app/Contents/Helpers"));
+        discover_app_helper_in(
+            base,
+            Path::new("/Applications/Guesthouse.app/Contents/Helpers"),
+            user_helpers.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = base;
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn discover_app_helper_in(
+    base: &str,
+    system_helpers: &Path,
+    user_helpers: Option<&Path>,
+) -> Option<PathBuf> {
+    let file = bin_name(base);
+    let system_candidate = system_helpers.join(&file);
+    if is_executable_file(&system_candidate) {
+        return Some(system_candidate);
+    }
+    if let Some(dir) = user_helpers {
+        let user_candidate = dir.join(&file);
+        if is_executable_file(&user_candidate) {
+            return Some(user_candidate);
+        }
     }
     None
 }
@@ -828,5 +874,102 @@ done
         );
 
         transport.close().await;
+    }
+
+    fn write_exec_stub(path: &Path, body: &[u8]) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn discover_bundled_binary_follows_symlinks_for_vm_and_lens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_bin_dir = tmp.path().join("Guesthouse.app/Contents/MacOS");
+        let link_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&app_bin_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let real_exe = app_bin_dir.join("ruxn-mcp");
+        let sibling_vm = app_bin_dir.join("guesthouse-vm");
+        let sibling_lens = app_bin_dir.join("lens");
+        write_exec_stub(&real_exe, b"bin");
+        // Mode 0644 sibling files must not be discovered as executables.
+        std::fs::write(&sibling_vm, b"vm").unwrap();
+        std::fs::write(&sibling_lens, b"lens").unwrap();
+        let symlink = link_dir.join("ruxn-mcp");
+        std::os::unix::fs::symlink(&real_exe, &symlink).unwrap();
+        assert!(discover_bundled_binary_from(&symlink, "guesthouse-vm").is_none());
+        assert!(discover_bundled_binary_from(&symlink, "lens").is_none());
+
+        write_exec_stub(&sibling_vm, b"vm");
+        write_exec_stub(&sibling_lens, b"lens");
+
+        assert_eq!(
+            discover_bundled_binary_from(&symlink, "guesthouse-vm").unwrap(),
+            std::fs::canonicalize(&sibling_vm).unwrap()
+        );
+        assert_eq!(
+            discover_bundled_binary_from(&symlink, "lens").unwrap(),
+            std::fs::canonicalize(&sibling_lens).unwrap()
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::remove_file(&sibling_vm).unwrap();
+            std::fs::remove_file(&sibling_lens).unwrap();
+            let helpers = tmp.path().join("Guesthouse.app/Contents/Helpers");
+            std::fs::create_dir_all(&helpers).unwrap();
+            let helper_vm = helpers.join("guesthouse-vm");
+            let helper_lens = helpers.join("lens");
+            write_exec_stub(&helper_vm, b"vm");
+            write_exec_stub(&helper_lens, b"lens");
+            assert_eq!(
+                discover_bundled_binary_from(&symlink, "guesthouse-vm").unwrap(),
+                std::fs::canonicalize(&helper_vm).unwrap()
+            );
+            assert_eq!(
+                discover_bundled_binary_from(&symlink, "lens").unwrap(),
+                std::fs::canonicalize(&helper_lens).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn discover_app_helper_prefers_system_then_user_helpers_and_skips_non_executables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_helpers = tmp.path().join("sys/Guesthouse.app/Contents/Helpers");
+        let usr_helpers = tmp.path().join("usr/Guesthouse.app/Contents/Helpers");
+        std::fs::create_dir_all(&sys_helpers).unwrap();
+        std::fs::create_dir_all(&usr_helpers).unwrap();
+
+        assert!(discover_app_helper_in("lens", &sys_helpers, Some(&usr_helpers)).is_none());
+
+        let usr_lens = usr_helpers.join("lens");
+        write_exec_stub(&usr_lens, b"user");
+        assert_eq!(
+            discover_app_helper_in("lens", &sys_helpers, Some(&usr_helpers)),
+            Some(usr_lens.clone())
+        );
+
+        // A non-executable (0644) or owner-unexecutable (0601) system helper must not shadow
+        // a working executable user helper.
+        let sys_lens = sys_helpers.join("lens");
+        std::fs::write(&sys_lens, b"sys").unwrap();
+        std::fs::set_permissions(&sys_lens, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            discover_app_helper_in("lens", &sys_helpers, Some(&usr_helpers)),
+            Some(usr_lens.clone())
+        );
+        std::fs::set_permissions(&sys_lens, std::fs::Permissions::from_mode(0o601)).unwrap();
+        assert_eq!(
+            discover_app_helper_in("lens", &sys_helpers, Some(&usr_helpers)),
+            Some(usr_lens)
+        );
+
+        std::fs::set_permissions(&sys_lens, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            discover_app_helper_in("lens", &sys_helpers, Some(&usr_helpers)),
+            Some(sys_lens)
+        );
     }
 }
