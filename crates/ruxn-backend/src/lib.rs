@@ -1,6 +1,7 @@
 //! Pluggable backend trait and implementations (`LocalBackend` and `HttpFleetBackend`).
 
 pub mod http;
+mod leases;
 pub mod local;
 mod local_reaper;
 pub mod local_screen;
@@ -83,6 +84,16 @@ impl ProviderStatus {
     }
 }
 
+/// Whose screen a target's name leads to: a name, and an id too, can be another machine's later, and
+/// a machine that was started again shows another screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenOf {
+    /// The machine's id, or the address of a host that is none of Guesthouse's machines.
+    pub target: String,
+    /// The run of the machine, where that is known.
+    pub run: Option<String>,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     async fn capabilities(&self) -> BackendResult<CapabilitiesResponse>;
@@ -100,6 +111,19 @@ pub trait Backend: Send + Sync {
     async fn screenshot(&self, id: &str, params: ScreenshotParams)
     -> BackendResult<ScreenshotData>;
     async fn input(&self, id: &str, req: InputRequest) -> BackendResult<InputResponse>;
+    /// Whose screen `id` leads to now, for input that comes later. `None` if this backend can't tell.
+    async fn screen_of(&self, _id: &str) -> BackendResult<Option<ScreenOf>> {
+        Ok(None)
+    }
+    /// Input for the screen that `screen_of` gave. Nothing is sent if `id` leads to another by now.
+    async fn input_for(
+        &self,
+        id: &str,
+        _screen: Option<&ScreenOf>,
+        req: InputRequest,
+    ) -> BackendResult<InputResponse> {
+        self.input(id, req).await
+    }
     async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData>;
     async fn resize(&self, id: &str, req: ResizeRequest) -> BackendResult<ResizeResponse>;
     async fn clipboard(&self, id: &str, req: ClipboardRequest) -> BackendResult<()>;

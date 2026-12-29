@@ -477,7 +477,7 @@ components:
         id: { type: string }
         name: { type: string }
         kind: { type: string, enum: [windows, linux, android, host] }
-        state: { type: string, enum: [running, off, starting, stopping, online, unknown] }
+        state: { type: string, enum: [running, paused, off, starting, stopping, online, unknown] }
         os: { type: string }
         display: { $ref: "#/components/schemas/DisplayInfo" }
         capabilities:

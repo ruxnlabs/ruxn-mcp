@@ -15,7 +15,8 @@ use ruxn_api::{
 };
 use ruxn_backend::providers::guesthouse::GuesthouseProvider;
 use ruxn_backend::providers::guesthouse_parse::{
-    GuesthouseMachineMeta, parse_list_json_output, read_machine_meta,
+    GuesthouseMachineMeta, parse_list_json_output, parse_share_output, parse_snapshots_json_output,
+    read_machine_meta,
 };
 use ruxn_backend::providers::guesthouse_windows::{
     ControlPipeTransport, WindowsGuesthouseProvider,
@@ -35,9 +36,6 @@ case "$1" in
   list)
     printf '%s\n' "Windows 11  win-11  windows  Running"
     printf '%s\n' "Ubuntu Dev  ubu-1   linux    Off"
-    ;;
-  duplicate)
-    printf '%s\n' "clone-1 is made, as clone-1."
     ;;
   snapshots)
     printf '%s\n' "3 December 2026, 12:00: clean [snap-1]"
@@ -59,7 +57,7 @@ esac
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_backend_discovers_providers_and_reaps_ttl() {
+async fn local_backend_discovers_providers() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
@@ -164,35 +162,13 @@ async fn local_backend_discovers_providers_and_reaps_ttl() {
     let share = backend.gpu_share().await.unwrap();
     assert_eq!(share.cards[0].name, "RTX 5090");
 
-    // Create throwaway with ttl_seconds = 0 and verify reaper runs `off` + `remove`
-    let _ = backend
-        .create_target(CreateTargetRequest {
-            from: "win-11".into(),
-            name: Some("win-11".into()),
-            throwaway: true,
-            delete_on_stop: true,
-            ttl_seconds: Some(0),
-            cores: None,
-            ram_gib: None,
-            vram_gib: None,
-            display: None,
-            network_policy: None,
-            warm_pool: None,
-            relay_token: None,
-        })
-        .await
-        .unwrap();
+    // What a copy and its ttl_seconds do is in tests/guard.rs.
     backend
         .power_target("win-11", PowerAction::Start)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    backend.reap_expired_now().await;
-
     let logged = std::fs::read_to_string(&log_file).unwrap();
-    assert!(logged.contains("duplicate win-11 --name win-11 --throwaway --delete-when-stopped"));
-    assert!(logged.contains("off win-11"));
-    assert!(logged.contains("remove win-11 --yes"));
+    assert!(logged.contains("start win-11"));
 }
 
 #[cfg(unix)]
@@ -1798,4 +1774,104 @@ esac
     assert_eq!(lines[0]["timeout_ms"], 600_000);
     assert_eq!(lines[1]["op"], "cp_in");
     assert_eq!(lines[1]["timeout_ms"], 120_000);
+}
+#[test]
+fn parse_share_output_handles_linux_gpu_lines() {
+    let entries = parse_list_json_output(
+        r#"[
+            {"id":"win-11","name":"Windows 11","os":"windows","running":true,"allow_mcp":true},
+            {"id":"hidden","name":"Secret VM","os":"linux","running":true,"allow_mcp":false}
+        ]"#,
+        &Default::default(),
+    )
+    .unwrap();
+    let sample = "RTX 5090\n  Whole card: 25% GPU, 4 GiB / 32 GiB\n  Windows 11: 25% GPU, 4 GiB\n  Secret VM: 5% GPU, 1 GiB\n";
+    let share = parse_share_output(sample, &entries);
+    assert_eq!(share.cards.len(), 1);
+    assert_eq!(share.cards[0].name, "RTX 5090");
+    assert_eq!(share.cards[0].whole_card, "25% GPU, 4 GiB / 32 GiB");
+    assert_eq!(share.cards[0].machines.len(), 1);
+    assert_eq!(share.cards[0].machines[0].name, "Windows 11");
+}
+
+#[test]
+fn parse_list_json_handles_paused_and_unresponsive_states() {
+    let json = r#"[
+        {"id":"p1","name":"Paused1","os":"linux","running":false,"paused":true,"state":"paused","allow_mcp":true},
+        {"id":"p2","name":"Paused2","os":"linux","running":false,"paused":true,"allow_mcp":true},
+        {"id":"u1","name":"Hung","os":"windows","running":false,"paused":false,"state":"unresponsive","allow_mcp":true}
+    ]"#;
+    let parsed = parse_list_json_output(json, &Default::default()).unwrap();
+    assert_eq!(parsed[0].target.state, TargetState::Paused);
+    assert_eq!(parsed[1].target.state, TargetState::Paused);
+    assert_eq!(parsed[2].target.state, TargetState::Unknown);
+    assert!(
+        parsed[0]
+            .target
+            .capabilities
+            .iter()
+            .any(|c| c == "gpu_share")
+    );
+}
+
+#[test]
+fn parse_snapshots_json_handles_macos_format() {
+    let json = r#"{
+        "id":"vm",
+        "name":"VM",
+        "snapshots":[
+            {"id":1,"tag":"1","name":"before","taken":1766900000,"automatic":false,"left_out":[{"path":"/tmp/x","why":"tmp"}]},
+            {"id":2,"name":"Automatic: update","taken":"2026-12-28T12:00:00Z","automatic":true}
+        ]
+    }"#;
+    let snaps = parse_snapshots_json_output(json).unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0].name, "before");
+    assert_eq!(snaps[0].tag.as_deref(), Some("1"));
+    assert_eq!(snaps[0].created_at.as_deref(), Some("1766900000"));
+    assert!(!snaps[0].automatic);
+    assert_eq!(snaps[1].tag.as_deref(), Some("2"));
+    assert_eq!(snaps[1].created_at.as_deref(), Some("2026-12-28T12:00:00Z"));
+    assert!(snaps[1].automatic);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_snapshots_prefers_json_and_falls_back_to_text() {
+    let json = r#"{
+        "id":"vm",
+        "name":"VM",
+        "snapshots":[
+            {"id":1,"tag":"1","name":"before","taken":1766900000,"automatic":false,"left_out":[{"path":"/tmp/x","why":"tmp"}]},
+            {"id":2,"name":"Automatic: update","taken":"2026-12-28T12:00:00Z","automatic":true}
+        ]
+    }"#;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let json_bin = tmp.path().join("vm-json");
+    let json_fixture = tmp.path().join("snaps.json");
+    std::fs::write(&json_fixture, json).unwrap();
+    write_program(
+        &json_bin,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"snapshots\" ] && [ \"$3\" = \"--json\" ]; then cat \"{}\"; else exit 1; fi\n",
+            json_fixture.display()
+        ),
+    );
+    let prov = GuesthouseProvider::with_paths(Some(json_bin), None);
+    let via_json = prov.list_snapshots("vm").await.unwrap();
+    assert_eq!(via_json.len(), 2);
+    assert_eq!(via_json[0].tag.as_deref(), Some("1"));
+
+    // Older Linux or macOS CLI rejecting --json (exit 1 or 2) falls back to text parser.
+    let txt_bin = tmp.path().join("vm-txt");
+    write_program(
+        &txt_bin,
+        "#!/bin/sh\nif [ \"$3\" = \"--json\" ]; then exit 1; fi\nprintf '%s\\n' '3 December 2026, 12:00: clean [snap-1]'\n",
+    );
+    let prov_txt = GuesthouseProvider::with_paths(Some(txt_bin), None);
+    let via_txt = prov_txt.list_snapshots("vm").await.unwrap();
+    assert_eq!(via_txt.len(), 1);
+    assert_eq!(via_txt[0].name, "clean");
+    assert_eq!(via_txt[0].tag.as_deref(), Some("snap-1"));
 }

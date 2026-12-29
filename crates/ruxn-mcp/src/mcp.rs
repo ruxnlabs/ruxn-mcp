@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, middleware};
 use ruxn_backend::Backend;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use crate::http_access::{self, Gate, HttpKey};
 use crate::pair_device::{self, PairDevices};
 use crate::secure_input::{self, SecureInputs};
 use crate::tools::{ToolResult, call_tool, list_tool_definitions};
@@ -543,13 +544,24 @@ where
     Ok(())
 }
 
-pub async fn run_http(server: McpServer, listen: SocketAddr) -> anyhow::Result<()> {
+pub async fn run_http(server: McpServer, listen: SocketAddr, key: HttpKey) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!("ruxn-mcp HTTP listening on http://{listen}/mcp");
+    serve_http(server, listener, key).await
+}
+
+/// Serves on `listener` whoever has the key. See [`crate::http_access`].
+pub async fn serve_http(
+    server: McpServer,
+    listener: tokio::net::TcpListener,
+    key: HttpKey,
+) -> anyhow::Result<()> {
+    let gate = Gate::new(listener.local_addr()?, key);
     let app = Router::new()
         .route("/mcp", post(http_mcp))
         .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(gate, http_access::gate))
         .with_state(server);
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!("ruxn-mcp HTTP listening on http://{listen}/mcp");
     axum::serve(listener, app).await?;
     Ok(())
 }

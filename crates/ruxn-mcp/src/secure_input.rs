@@ -6,6 +6,9 @@
 //! screen and types the text; it goes to the machine as key presses. The model learns only that it
 //! was entered, cancelled, or never came.
 //!
+//! It is for the machine as it ran when the model asked. If that was turned off or started again
+//! since, or its name is another machine's, the field is gone, and the text goes nowhere.
+//!
 //! The page is served on the loopback address only, under a random single-use path that stops
 //! working after ten minutes. Nothing typed is logged, stored or returned.
 
@@ -20,7 +23,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
 use ruxn_api::{CoordSpace, ImageFormat, InputAction, InputRequest, ScreenshotParams};
-use ruxn_backend::Backend;
+use ruxn_backend::{Backend, ScreenOf};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,10 +74,13 @@ enum Answer {
     Sending,
     Entered,
     Cancelled,
+    /// The screen that the text was for is gone.
+    TargetChanged,
 }
 
 struct Pending {
     target_id: String,
+    screen: Option<ScreenOf>,
     label: String,
     secret: bool,
     press_enter: bool,
@@ -136,11 +142,19 @@ impl SecureInputs {
             ));
         }
         // A target that can't be seen can't be typed into: say so now, not after the person typed.
-        if let Err(error) = self.backend.screenshot(target_id, preview()).await {
-            return ToolResult::err(format!(
-                "target '{target_id}' can't take input now: {error}"
-            ));
-        }
+        let seen = self.backend.screenshot(target_id, preview()).await;
+        let screen = match seen {
+            Ok(_) => self.backend.screen_of(target_id).await,
+            Err(error) => Err(error),
+        };
+        let screen = match screen {
+            Ok(screen) => screen,
+            Err(error) => {
+                return ToolResult::err(format!(
+                    "target '{target_id}' can't take input now: {error}"
+                ));
+            }
+        };
         let address = match self.listening().await {
             Ok(address) => address,
             Err(error) => {
@@ -158,6 +172,7 @@ impl SecureInputs {
             id.clone(),
             Pending {
                 target_id: target_id.to_owned(),
+                screen,
                 label: label.to_owned(),
                 secret: args.secret.unwrap_or(true),
                 press_enter: args.press_enter,
@@ -186,6 +201,7 @@ impl SecureInputs {
                 let status = match ask.answer {
                     Answer::Entered => Some("entered"),
                     Answer::Cancelled => Some("cancelled"),
+                    Answer::TargetChanged => Some("target_changed"),
                     _ if ask.made.elapsed() >= LIFETIME => Some("expired"),
                     _ if Instant::now() >= deadline => Some("pending"),
                     _ => None,
@@ -237,6 +253,21 @@ impl SecureInputs {
         })
     }
 
+    /// Whether the screen that the text for `id` was meant for is gone, which ends the request. A
+    /// target that can't be reached just now may still be the same.
+    async fn is_changed(&self, id: &str) -> bool {
+        let (target, screen) = match self.pending.lock().await.get(id) {
+            Some(ask) => (ask.target_id.clone(), ask.screen.clone()),
+            None => return false,
+        };
+        let changed = screen.is_some()
+            && matches!(self.backend.screen_of(&target).await, Ok(now) if now != screen);
+        if changed {
+            self.settle(id, Answer::TargetChanged).await;
+        }
+        changed
+    }
+
     async fn settle(&self, id: &str, answer: Answer) {
         if let Some(ask) = self.pending.lock().await.get_mut(id) {
             ask.answer = answer;
@@ -253,7 +284,16 @@ fn preview() -> ScreenshotParams {
     }
 }
 
+fn target_changed() -> Response {
+    let why = "The machine was turned off or started again since this link was made, or its name is \
+another machine's now. This link is over.";
+    (StatusCode::GONE, Html(page::note(why))).into_response()
+}
+
 async fn show(State(inputs): State<Arc<SecureInputs>>, Path(id): Path<String>) -> Response {
+    if inputs.waiting(&id).await.is_some() && inputs.is_changed(&id).await {
+        return target_changed();
+    }
     match inputs.waiting(&id).await {
         Some((target, label, secret, enter)) => {
             Html(page::form(&target, &label, secret, enter, None)).into_response()
@@ -270,6 +310,9 @@ async fn screen(State(inputs): State<Arc<SecureInputs>>, Path(id): Path<String>)
     let Some((target, ..)) = inputs.waiting(&id).await else {
         return StatusCode::GONE.into_response();
     };
+    if inputs.is_changed(&id).await {
+        return StatusCode::GONE.into_response();
+    }
     match inputs.backend.screenshot(&target, preview()).await {
         Ok(shot) => (
             [(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"))],
@@ -314,14 +357,17 @@ async fn take(
         ))
         .into_response();
     }
-    {
+    let screen = {
         // Claimed before the await, so the same text is never typed twice.
         let mut pending = inputs.pending.lock().await;
         match pending.get_mut(&id) {
-            Some(ask) if ask.answer == Answer::Waiting => ask.answer = Answer::Sending,
+            Some(ask) if ask.answer == Answer::Waiting => {
+                ask.answer = Answer::Sending;
+                ask.screen.clone()
+            }
             _ => return gone(),
         }
-    }
+    };
     let mut actions = vec![InputAction::Text { text: sent.value }];
     if enter {
         actions.push(InputAction::Key {
@@ -330,8 +376,9 @@ async fn take(
     }
     let typed = inputs
         .backend
-        .input(
+        .input_for(
             &target,
+            screen.as_ref(),
             InputRequest {
                 coord_space: CoordSpace::Pixels,
                 actions,
@@ -346,6 +393,7 @@ async fn take(
             )))
             .into_response()
         }
+        Err(_) if inputs.is_changed(&id).await => target_changed(),
         Err(_) => {
             // The reason may quote what was typed, so it is not shown to anyone.
             inputs.settle(&id, Answer::Waiting).await;

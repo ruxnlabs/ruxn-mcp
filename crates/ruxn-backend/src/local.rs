@@ -1,9 +1,8 @@
 //! `LocalBackend`: composes `GuesthouseProvider`, `RemotemanProvider`, `TransportPool`, and TTL reaper.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ruxn_api::{
@@ -18,11 +17,14 @@ use ruxn_api::{
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::leases::Leases;
 use crate::local_reaper::{reap_once, spawn_reaper};
 use crate::local_screen::{LocalScreenEndpoint, LocalScreenPool};
 use crate::providers::guesthouse::GuesthouseProvider;
 use crate::providers::guesthouse_agent;
-use crate::providers::guesthouse_parse::GuesthouseTargetEntry;
+use crate::providers::guesthouse_parse::{
+    GuesthouseTargetEntry, mcp_disabled_error, select_guesthouse_entry,
+};
 use crate::providers::guesthouse_windows::{
     WindowsGuesthouseProvider, enrich_windows_endpoint, lan_address,
 };
@@ -30,10 +32,20 @@ use crate::providers::handoff::hand_off;
 use crate::providers::pairing::Pairing;
 use crate::providers::remoteman::RemotemanProvider;
 use crate::shot_space::ShotSpaces;
-use crate::transport::{DisplayEndpoint, DisplayTransport, TransportPool, discover_remoteman_ctl};
-use crate::{Backend, BackendError, BackendResult, ProviderStatus};
+use crate::transport::{
+    DisplayEndpoint, DisplayTransport, TransportPool, another_run, discover_remoteman_ctl,
+};
+use crate::{Backend, BackendError, BackendResult, ProviderStatus, ScreenOf};
 
 const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a word a caller used leads to.
+struct Resolved {
+    entry: Option<GuesthouseTargetEntry>,
+    via_windows: bool,
+    /// The remote views of the machines that are off limits.
+    closed: Vec<DisplayEndpoint>,
+}
 
 pub struct LocalBackend {
     guesthouse: GuesthouseProvider,
@@ -42,7 +54,7 @@ pub struct LocalBackend {
     local_pool: Arc<LocalScreenPool>,
     pool: Arc<TransportPool>,
     shots: ShotSpaces,
-    ttl_deadlines: Arc<Mutex<HashMap<String, Instant>>>,
+    leases: Arc<Leases>,
     reaper_interval: Duration,
     reaper_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -90,6 +102,7 @@ impl LocalBackend {
         ctl_bin: Option<PathBuf>,
         reaper_interval: Duration,
     ) -> Self {
+        let leases = Leases::new(guesthouse.copies_dir.clone());
         let backend = Self {
             guesthouse,
             guesthouse_win,
@@ -97,7 +110,7 @@ impl LocalBackend {
             local_pool: Arc::new(LocalScreenPool::new()),
             pool: Arc::new(TransportPool::new(ctl_bin)),
             shots: ShotSpaces::default(),
-            ttl_deadlines: Arc::new(Mutex::new(HashMap::new())),
+            leases: Arc::new(leases),
             reaper_interval,
             reaper_task: Mutex::new(None),
         };
@@ -106,7 +119,7 @@ impl LocalBackend {
                 backend.guesthouse.clone(),
                 backend.local_pool.clone(),
                 backend.pool.clone(),
-                backend.ttl_deadlines.clone(),
+                backend.leases.clone(),
                 reaper_interval,
             );
         }
@@ -120,7 +133,7 @@ impl LocalBackend {
                 self.guesthouse.clone(),
                 self.local_pool.clone(),
                 self.pool.clone(),
-                self.ttl_deadlines.clone(),
+                self.leases.clone(),
                 self.reaper_interval,
             );
         }
@@ -128,13 +141,7 @@ impl LocalBackend {
 
     /// Runs a single TTL reaper pass immediately (useful for deterministic tests).
     pub async fn reap_expired_now(&self) {
-        reap_once(
-            &self.guesthouse,
-            &self.local_pool,
-            &self.pool,
-            &self.ttl_deadlines,
-        )
-        .await;
+        reap_once(&self.guesthouse, &self.local_pool, &self.pool, &self.leases).await;
     }
 
     async fn gather_guesthouse_vms(&self) -> BackendResult<(Vec<GuesthouseTargetEntry>, bool)> {
@@ -144,13 +151,14 @@ impl LocalBackend {
         Ok((self.guesthouse.list_all_targets().await?, false))
     }
 
-    async fn resolve_guesthouse_entry(
-        &self,
-        id: &str,
-    ) -> BackendResult<(Option<GuesthouseTargetEntry>, bool)> {
+    async fn resolve_guesthouse_entry(&self, id: &str) -> BackendResult<Resolved> {
         let (entries, via_windows) = self.gather_guesthouse_vms().await?;
-        let entry = select_guesthouse_entry(entries, id)?;
-        Ok((entry, via_windows))
+        let closed = closed_views(&entries);
+        Ok(Resolved {
+            entry: select_guesthouse_entry(entries, id)?,
+            via_windows,
+            closed,
+        })
     }
 
     async fn resolve_display(
@@ -159,10 +167,14 @@ impl LocalBackend {
         enrich: bool,
     ) -> BackendResult<(String, DisplayEndpoint, bool)> {
         validate_identifier("target", id)?;
-        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        let Resolved {
+            entry,
+            via_windows,
+            closed,
+        } = self.resolve_guesthouse_entry(id).await?;
         if let Some(entry) = entry {
             if !entry.allow_mcp {
-                return Err(mcp_disabled_error(&entry.target.name));
+                return Err(mcp_disabled_error(id));
             }
             let mut ep = entry.endpoint.ok_or_else(|| {
                 BackendError::NotSupported(format!(
@@ -203,17 +215,30 @@ impl LocalBackend {
             .find(|h| h.id == id || h.name == id || h.addr == id)
         {
             let ep = h.to_display_endpoint();
+            if closed.iter().any(|view| view.is_reached_by(&ep)) {
+                return Err(mcp_disabled_error(id));
+            }
             return Ok((h.name, ep, false));
         }
         Err(BackendError::NotFound(format!("target '{id}' not found")))
     }
 
     async fn transport_for(&self, id: &str) -> BackendResult<Arc<dyn DisplayTransport>> {
+        self.target_and_transport(id).await.map(|(_, t)| t)
+    }
+
+    /// The way to the screen of what `id` leads to now, and what that is, as in [`ScreenOf`].
+    async fn target_and_transport(
+        &self,
+        id: &str,
+    ) -> BackendResult<(String, Arc<dyn DisplayTransport>)> {
         validate_identifier("target", id)?;
-        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        let Resolved {
+            entry, via_windows, ..
+        } = self.resolve_guesthouse_entry(id).await?;
         if let Some(entry) = entry {
             if !entry.allow_mcp {
-                return Err(mcp_disabled_error(&entry.target.name));
+                return Err(mcp_disabled_error(id));
             }
             if entry.supports_local_screen {
                 let local_ep = if via_windows {
@@ -232,7 +257,7 @@ impl LocalBackend {
                 };
                 if let Some(ep) = local_ep {
                     match self.local_pool.get_or_create(&entry.target.id, ep).await {
-                        Ok(t) => return Ok(t),
+                        Ok(t) => return Ok((entry.target.id, t)),
                         Err(BackendError::NotSupported(_)) if entry.endpoint.is_some() => {}
                         Err(err) => return Err(err),
                     }
@@ -244,18 +269,22 @@ impl LocalBackend {
                     entry.target.name
                 ))
             })?;
-            return self.pool.get_or_create(id, endpoint).await;
+            let t = self.pool.get_or_create(&entry.target.id, endpoint).await?;
+            return Ok((entry.target.id, t));
         }
         let (_, endpoint, _) = self.resolve_display(id, false).await?;
-        self.pool.get_or_create(id, endpoint).await
+        let target = endpoint.addr.clone();
+        Ok((target, self.pool.get_or_create(id, endpoint).await?))
     }
 
     async fn resolve_guesthouse_id(&self, id: &str) -> BackendResult<(String, bool)> {
         validate_identifier("target", id)?;
-        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        let Resolved {
+            entry, via_windows, ..
+        } = self.resolve_guesthouse_entry(id).await?;
         if let Some(entry) = entry {
             if !entry.allow_mcp {
-                return Err(mcp_disabled_error(&entry.target.name));
+                return Err(mcp_disabled_error(id));
             }
             return Ok((entry.target.id, via_windows));
         }
@@ -276,7 +305,9 @@ impl LocalBackend {
         &self,
         id: &str,
     ) -> BackendResult<(GuesthouseTargetEntry, &std::path::Path)> {
-        let (entry, via_windows) = self.resolve_guesthouse_entry(id).await?;
+        let Resolved {
+            entry, via_windows, ..
+        } = self.resolve_guesthouse_entry(id).await?;
         if let Some(entry) = entry {
             if via_windows {
                 return Err(BackendError::NotSupported(
@@ -284,7 +315,7 @@ impl LocalBackend {
                 ));
             }
             if !entry.allow_mcp {
-                return Err(mcp_disabled_error(&entry.target.name));
+                return Err(mcp_disabled_error(id));
             }
             let vm_bin = self.guesthouse.vm_bin.as_deref().ok_or_else(|| {
                 BackendError::NotSupported("guesthouse-vm CLI is not present on this host".into())
@@ -305,38 +336,17 @@ impl LocalBackend {
     }
 }
 
-fn select_guesthouse_entry(
-    entries: Vec<GuesthouseTargetEntry>,
-    id: &str,
-) -> BackendResult<Option<GuesthouseTargetEntry>> {
-    let mut name_matches: Vec<GuesthouseTargetEntry> = Vec::new();
-    for entry in entries {
-        if entry.target.id == id {
-            return Ok(Some(entry));
-        }
-        if entry.target.name == id {
-            name_matches.push(entry);
-        }
-    }
-    match name_matches.len() {
-        0 => Ok(None),
-        1 => Ok(name_matches.into_iter().next()),
-        _ => Err(BackendError::Conflict(format!(
-            "target name '{id}' is ambiguous; use its machine id"
-        ))),
-    }
+/// The remote views of the machines that are off limits. Paired with remoteman, or written down in
+/// hosts.json, such a machine is a host like any other, and is off limits as one too.
+fn closed_views(machines: &[GuesthouseTargetEntry]) -> Vec<DisplayEndpoint> {
+    let closed = machines.iter().filter(|m| !m.allow_mcp);
+    closed.filter_map(|m| m.endpoint.clone()).collect()
 }
 
 fn push_cap(caps: &mut Vec<String>, cap: &str) {
     if !caps.iter().any(|c| c == cap) {
         caps.push(cap.to_owned());
     }
-}
-
-fn mcp_disabled_error(name: &str) -> BackendError {
-    BackendError::Conflict(format!(
-        "MCP control is disabled for VM '{name}'. Enable \"Allow MCP control\" in Guesthouse."
-    ))
 }
 
 #[async_trait]
@@ -377,6 +387,7 @@ impl Backend for LocalBackend {
         let has_ctl = self.pool.ctl_bin().is_some();
         let has_agent_cli = self.guesthouse.has_lifecycle();
         let (entries, via_windows) = self.gather_guesthouse_vms().await?;
+        let closed = closed_views(&entries);
         for entry in entries.into_iter().filter(|e| e.allow_mcp) {
             let mut vm = entry.target;
             if entry.supports_local_screen || (entry.endpoint.is_some() && has_ctl) {
@@ -409,6 +420,10 @@ impl Backend for LocalBackend {
             targets.push(vm);
         }
         for host in self.remoteman.list_hosts() {
+            let ep = host.to_display_endpoint();
+            if closed.iter().any(|view| view.is_reached_by(&ep)) {
+                continue;
+            }
             if !targets.iter().any(|t| t.id == host.id) {
                 targets.push(host.to_target());
             }
@@ -432,16 +447,11 @@ impl Backend for LocalBackend {
                 "relay_token is only supported by ruxn-fleet".into(),
             ));
         }
-        let target = self.guesthouse.create_throwaway(&req).await?;
-        if let Some(ttl) = req.ttl_seconds {
+        if req.ttl_seconds.is_some() {
             self.ensure_reaper().await;
-            let deadline = Instant::now() + Duration::from_secs(ttl);
-            self.ttl_deadlines
-                .lock()
-                .await
-                .insert(target.id.clone(), deadline);
         }
-        Ok(target)
+        let copy = self.guesthouse.duplicate(&req, &self.leases).await?;
+        self.guesthouse.set_up_copy(&copy, &req).await
     }
 
     async fn power_target(&self, id: &str, action: PowerAction) -> BackendResult<PowerResponse> {
@@ -498,12 +508,11 @@ impl Backend for LocalBackend {
         self.local_pool.evict(&vm_id).await;
         self.pool.evict(id).await;
         self.pool.evict(&vm_id).await;
-        self.ttl_deadlines.lock().await.remove(&vm_id);
         if via_windows {
-            self.guesthouse_win.delete_target(&vm_id).await
-        } else {
-            self.guesthouse.delete_target(&vm_id).await
+            return self.guesthouse_win.delete_target(&vm_id).await;
         }
+        // If it is a copy whose time runs, its lease goes with it, and it is forgotten once that is up.
+        self.guesthouse.delete_target(&vm_id).await
     }
 
     async fn screenshot(
@@ -520,6 +529,29 @@ impl Backend for LocalBackend {
         validate_input_request(&req)?;
         let t = self.transport_for(id).await?;
         self.shots.input(id, t.as_ref(), req).await
+    }
+
+    async fn screen_of(&self, id: &str) -> BackendResult<Option<ScreenOf>> {
+        let (target, t) = self.target_and_transport(id).await?;
+        let run = t.run().await?;
+        Ok(Some(ScreenOf { target, run }))
+    }
+
+    async fn input_for(
+        &self,
+        id: &str,
+        screen: Option<&ScreenOf>,
+        req: InputRequest,
+    ) -> BackendResult<InputResponse> {
+        let Some(screen) = screen else {
+            return self.input(id, req).await;
+        };
+        validate_input_request(&req)?;
+        let (target, t) = self.target_and_transport(id).await?;
+        if target != screen.target {
+            return Err(another_run());
+        }
+        t.input_for(screen.run.as_deref(), req).await
     }
 
     async fn step(&self, id: &str, req: StepRequest) -> BackendResult<ScreenshotData> {
@@ -645,11 +677,13 @@ impl Backend for LocalBackend {
     }
 
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
-        let (name, _, via_windows) = self.resolve_display(id, false).await?;
+        // By its id: guesthouse-vm would take a name for the machine that has it as its id.
+        let (vm_id, via_windows) = self.resolve_guesthouse_id(id).await?;
+        self.resolve_display(&vm_id, false).await?;
         if via_windows {
-            Pairing::open_windows(self.guesthouse_win.clone(), name, seconds).await
+            Pairing::open_windows(self.guesthouse_win.clone(), vm_id, seconds).await
         } else {
-            Pairing::open(self.guesthouse.vm_bin.as_deref(), &name, seconds).await
+            Pairing::open(self.guesthouse.vm_bin.as_deref(), &vm_id, seconds).await
         }
     }
 

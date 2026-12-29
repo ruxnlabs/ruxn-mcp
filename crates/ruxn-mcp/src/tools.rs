@@ -217,7 +217,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "create_throwaway",
-            "Clone a base VM as a throwaway with optional ttl_seconds.",
+            "Copy a VM that is shut down as a throwaway, which is deleted once it has run and stopped, or when ttl_seconds are over. A name, if given, must not be one a machine has. Use the returned id for everything after.",
             schema_json::<CreateThrowawayArgs>(),
         ),
         tool_def(
@@ -227,7 +227,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "snapshot_target",
-            "List, create, or restore VM snapshots.",
+            "List, create, or restore VM snapshots. For restore, pass the snapshot's tag (when present) or name.",
             schema_json::<SnapshotTargetArgs>(),
         ),
         tool_def(
