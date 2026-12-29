@@ -360,6 +360,7 @@ async fn post_cp(
         message: None,
         files: Some(1),
         skipped: Vec::new(),
+        skipped_total: None,
     })
     .into_response()
 }
@@ -945,6 +946,7 @@ async fn http_exec_and_cp_do_not_follow_307_redirects() {
                     message: None,
                     files: None,
                     skipped: Vec::new(),
+                    skipped_total: None,
                 })
             }
         }

@@ -5,6 +5,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const MCP_STREAM_LIMIT: usize = 32 * 1024;
+/// Maximum serialized compact JSON size (in bytes, and therefore also <= UTF-8 chars) emitted by
+/// MCP `exec` and `cp` tool responses so they stay safely below client spill-to-disk thresholds.
+pub const MAX_MCP_TOOL_RESPONSE_BYTES: usize = 40_000;
+/// Maximum number of relative entries retained in `CpResponse.skipped` before reporting
+/// `skipped_total`.
+pub const MAX_CP_SKIPPED_ENTRIES: usize = 50;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_CP_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 600_000;
@@ -528,6 +534,256 @@ pub struct CpResponse {
     /// Relative names of entries that were skipped, if any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+    /// Total number of skipped entries when `skipped` was capped for MCP response bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_total: Option<u64>,
+}
+
+fn json_escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\x08' | '\x0C' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6, // \u00xx
+        c => c.len_utf8(),
+    }
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    s.chars().map(json_escaped_char_len).sum()
+}
+
+/// Keeps the head (~40%) and tail (~60%) of `s` so the JSON-escaped inner string fits within
+/// `max_json_bytes`, inserting a clear omission marker between them. Returns `None` if `s`
+/// already fits.
+fn truncate_head_tail_for_json(s: &str, max_json_bytes: usize) -> Option<String> {
+    if json_escaped_str_len(s) <= max_json_bytes {
+        return None;
+    }
+    if max_json_bytes == 0 {
+        return Some(String::new());
+    }
+
+    let worst_marker = format!("\n...[truncated: omitted {} bytes]...\n", s.len());
+    let marker_reserve = json_escaped_str_len(&worst_marker);
+    if max_json_bytes <= marker_reserve {
+        let compact_worst = format!("...[omitted {}B]...", s.len());
+        let compact_reserve = json_escaped_str_len(&compact_worst);
+        if max_json_bytes <= compact_reserve {
+            // Budget is too small even for the short marker: keep a valid UTF-8 prefix.
+            let mut used = 0usize;
+            let mut end = 0usize;
+            for (idx, ch) in s.char_indices() {
+                let len = json_escaped_char_len(ch);
+                if used + len > max_json_bytes {
+                    break;
+                }
+                used += len;
+                end = idx + ch.len_utf8();
+            }
+            return Some(s[..end].to_owned());
+        }
+        let budget = max_json_bytes - compact_reserve;
+        let head_budget = (budget * 2) / 5;
+        let tail_budget = budget - head_budget;
+        let (head_end, tail_start) = split_head_tail_bounds(s, head_budget, tail_budget);
+        let omitted = tail_start.saturating_sub(head_end);
+        let marker = format!("...[omitted {omitted}B]...");
+        return Some(format!("{}{marker}{}", &s[..head_end], &s[tail_start..]));
+    }
+
+    let content_budget = max_json_bytes - marker_reserve;
+    // Keep 40% head and 60% tail because errors and summaries usually appear near the end.
+    let head_budget = (content_budget * 2) / 5;
+    let tail_budget = content_budget - head_budget;
+    let (head_end, tail_start) = split_head_tail_bounds(s, head_budget, tail_budget);
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n...[truncated: omitted {omitted} bytes]...\n");
+    Some(format!("{}{marker}{}", &s[..head_end], &s[tail_start..]))
+}
+
+fn split_head_tail_bounds(s: &str, head_budget: usize, tail_budget: usize) -> (usize, usize) {
+    let mut head_used = 0usize;
+    let mut head_end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let len = json_escaped_char_len(ch);
+        if head_used + len > head_budget {
+            break;
+        }
+        head_used += len;
+        head_end = idx + ch.len_utf8();
+    }
+
+    let mut tail_used = 0usize;
+    let mut tail_start = s.len();
+    for (idx, ch) in s[head_end..].char_indices().rev() {
+        let len = json_escaped_char_len(ch);
+        if tail_used + len > tail_budget {
+            break;
+        }
+        tail_used += len;
+        tail_start = head_end + idx;
+    }
+
+    (head_end, tail_start)
+}
+
+fn serialized_compact_len<T: Serialize>(val: &T) -> usize {
+    serde_json::to_vec(val)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Ensures the compact JSON encoding of an `ExecResponse` stays within `max_bytes` (in UTF-8
+/// bytes, hence also <= `max_bytes` Unicode scalar chars), even when control characters, quotes,
+/// or newlines expand under JSON escaping.
+///
+/// When trimming is required, sets `truncated = true` and keeps both the head and tail of
+/// oversized streams with an inline omission count so errors at the end remain visible.
+pub fn cap_exec_response_for_mcp(resp: &mut ExecResponse, max_bytes: usize) {
+    if serialized_compact_len(resp) <= max_bytes {
+        return;
+    }
+
+    resp.truncated = true;
+
+    // Measure serialized overhead without stdout/stderr.
+    let probe = ExecResponse {
+        exit_code: resp.exit_code,
+        error: resp.error,
+        duration_ms: resp.duration_ms,
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: true,
+        message: resp.message.clone(),
+        killed_children: resp.killed_children,
+    };
+    let mut base_len = serialized_compact_len(&probe);
+
+    // Guard against an unexpectedly huge diagnostic message starving stdout/stderr.
+    let max_msg_budget = (max_bytes / 8).min(2048);
+    if base_len > max_bytes
+        || resp
+            .message
+            .as_ref()
+            .is_some_and(|m| json_escaped_str_len(m) > max_msg_budget)
+    {
+        if let Some(msg) = resp.message.as_mut() {
+            let empty_msg_probe = ExecResponse {
+                message: Some(String::new()),
+                ..probe
+            };
+            let allowed = max_bytes
+                .saturating_sub(serialized_compact_len(&empty_msg_probe))
+                .min(max_msg_budget);
+            if let Some(trimmed) = truncate_head_tail_for_json(msg, allowed) {
+                *msg = trimmed;
+            }
+        }
+        let updated_probe = ExecResponse {
+            exit_code: resp.exit_code,
+            error: resp.error,
+            duration_ms: resp.duration_ms,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: true,
+            message: resp.message.clone(),
+            killed_children: resp.killed_children,
+        };
+        base_len = serialized_compact_len(&updated_probe);
+    }
+
+    let stream_budget = max_bytes.saturating_sub(base_len);
+    let out_len = json_escaped_str_len(&resp.stdout);
+    let err_len = json_escaped_str_len(&resp.stderr);
+    let half = stream_budget / 2;
+    let (out_budget, err_budget) = if out_len <= half {
+        (out_len, stream_budget.saturating_sub(out_len))
+    } else if err_len <= half {
+        (stream_budget.saturating_sub(err_len), err_len)
+    } else {
+        (half, stream_budget.saturating_sub(half))
+    };
+
+    if let Some(trimmed) = truncate_head_tail_for_json(&resp.stdout, out_budget) {
+        resp.stdout = trimmed;
+    }
+    if let Some(trimmed) = truncate_head_tail_for_json(&resp.stderr, err_budget) {
+        resp.stderr = trimmed;
+    }
+
+    // Defensive safeguard: guarantee the final serialized payload never exceeds `max_bytes`.
+    while serialized_compact_len(resp) > max_bytes {
+        let excess = serialized_compact_len(resp) - max_bytes;
+        if !resp.stdout.is_empty() && resp.stdout.len() >= resp.stderr.len() {
+            let next = json_escaped_str_len(&resp.stdout).saturating_sub(excess.max(64));
+            resp.stdout = truncate_head_tail_for_json(&resp.stdout, next).unwrap_or_default();
+        } else if !resp.stderr.is_empty() {
+            let next = json_escaped_str_len(&resp.stderr).saturating_sub(excess.max(64));
+            resp.stderr = truncate_head_tail_for_json(&resp.stderr, next).unwrap_or_default();
+        } else if let Some(msg) = resp.message.as_mut().filter(|m| !m.is_empty()) {
+            let next = json_escaped_str_len(msg).saturating_sub(excess.max(64));
+            *msg = truncate_head_tail_for_json(msg, next).unwrap_or_default();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Ensures the compact JSON encoding of a `CpResponse` stays within `max_bytes` and caps
+/// `skipped` at `MAX_CP_SKIPPED_ENTRIES` while reporting the exact `skipped_total` whenever
+/// entries are omitted.
+pub fn cap_cp_response_for_mcp(resp: &mut CpResponse, max_bytes: usize) {
+    let total_skipped = resp
+        .skipped_total
+        .unwrap_or(0)
+        .max(resp.skipped.len() as u64);
+    if resp.skipped.len() > MAX_CP_SKIPPED_ENTRIES {
+        resp.skipped.truncate(MAX_CP_SKIPPED_ENTRIES);
+        resp.skipped_total = Some(total_skipped);
+    }
+
+    if serialized_compact_len(resp) <= max_bytes {
+        return;
+    }
+
+    // Reserve room for metadata first: trim an oversized message before dropping skipped entries,
+    // keeping at most 2 KiB (or 1/8 of the cap) for `message`.
+    let max_msg_budget = (max_bytes / 8).min(2048);
+    if let Some(msg) = resp.message.as_mut()
+        && json_escaped_str_len(msg) > max_msg_budget
+        && let Some(trimmed) = truncate_head_tail_for_json(msg, max_msg_budget)
+    {
+        *msg = trimmed;
+    }
+
+    // Drop trailing `skipped` entries until the compact JSON fits, always recording `skipped_total`.
+    while serialized_compact_len(resp) > max_bytes && !resp.skipped.is_empty() {
+        resp.skipped_total = Some(total_skipped);
+        let drop_n = if resp.skipped.len() > 8 {
+            resp.skipped.len() / 2
+        } else {
+            1
+        };
+        let keep = resp.skipped.len().saturating_sub(drop_n);
+        resp.skipped.truncate(keep);
+    }
+
+    // If `message` alone still exceeds `max_bytes`, trim it down to fit exactly.
+    if serialized_compact_len(resp) > max_bytes
+        && let Some(msg) = resp.message.as_mut()
+    {
+        let probe = CpResponse {
+            bytes: resp.bytes,
+            error: resp.error,
+            message: Some(String::new()),
+            files: resp.files,
+            skipped: resp.skipped.clone(),
+            skipped_total: resp.skipped_total,
+        };
+        let allowed = max_bytes.saturating_sub(serialized_compact_len(&probe));
+        if let Some(trimmed) = truncate_head_tail_for_json(msg, allowed) {
+            *msg = trimmed;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +1156,7 @@ mod tests {
             ),
             files: Some(0),
             skipped: Vec::new(),
+            skipped_total: None,
         };
         sanitize_cp_response(&mut resp);
         assert_eq!(resp.bytes, 0);
@@ -908,6 +1165,176 @@ mod tests {
         assert_eq!(
             resp.message.as_deref(),
             Some("copy could not be started (<redacted>)")
+        );
+    }
+
+    #[test]
+    fn json_escaped_str_len_matches_serde_json_across_control_and_unicode_chars() {
+        let mut all = String::new();
+        for code in 0u32..=0x7F {
+            all.push(char::from_u32(code).unwrap());
+        }
+        all.push_str("äöüß—€🦀日本語");
+        let serialized = serde_json::to_string(&all).unwrap();
+        assert_eq!(json_escaped_str_len(&all), serialized.len() - 2);
+    }
+
+    #[test]
+    fn cap_exec_response_keeps_head_and_tail_under_40k_even_for_escaped_streams() {
+        // Normal response stays completely untouched.
+        let mut small = ExecResponse {
+            exit_code: Some(0),
+            error: None,
+            duration_ms: 10,
+            stdout: "hello\nworld\n".into(),
+            stderr: String::new(),
+            truncated: false,
+            message: None,
+            killed_children: false,
+        };
+        cap_exec_response_for_mcp(&mut small, MAX_MCP_TOOL_RESPONSE_BYTES);
+        assert!(!small.truncated);
+        assert_eq!(small.stdout, "hello\nworld\n");
+
+        // Dual 32 KiB stdout + 32 KiB stderr (= 64 KiB raw) keeps head + tail of both.
+        let mut dual = ExecResponse {
+            exit_code: Some(1),
+            error: None,
+            duration_ms: 500,
+            stdout: format!("OUT_HEAD\n{}\nOUT_TAIL", "a".repeat(MCP_STREAM_LIMIT - 20)),
+            stderr: format!("ERR_HEAD\n{}\nERR_TAIL", "b".repeat(MCP_STREAM_LIMIT - 20)),
+            truncated: false,
+            message: None,
+            killed_children: false,
+        };
+        cap_exec_response_for_mcp(&mut dual, MAX_MCP_TOOL_RESPONSE_BYTES);
+        let encoded = serde_json::to_string(&dual).unwrap();
+        assert!(
+            encoded.len() <= MAX_MCP_TOOL_RESPONSE_BYTES,
+            "{}",
+            encoded.len()
+        );
+        assert!(encoded.chars().count() <= MAX_MCP_TOOL_RESPONSE_BYTES);
+        assert!(dual.truncated);
+        assert!(dual.stdout.starts_with("OUT_HEAD\n"));
+        assert!(dual.stdout.ends_with("\nOUT_TAIL"));
+        assert!(dual.stdout.contains("truncated: omitted "));
+        assert!(dual.stderr.starts_with("ERR_HEAD\n"));
+        assert!(dual.stderr.ends_with("\nERR_TAIL"));
+        assert!(dual.stderr.contains("truncated: omitted "));
+
+        // Pathological escaping: 32 KiB of \x01 (6x expansion -> 192 KiB) + small stderr
+        // preserves stderr untouched and keeps stdout head + tail inside 40,000 bytes.
+        let mut escaped = ExecResponse {
+            exit_code: Some(2),
+            error: None,
+            duration_ms: 123,
+            stdout: format!(
+                "START_ESC{}\nEND_ESC",
+                "\u{0001}".repeat(MCP_STREAM_LIMIT - 20)
+            ),
+            stderr: "important error line".into(),
+            truncated: false,
+            message: None,
+            killed_children: false,
+        };
+        cap_exec_response_for_mcp(&mut escaped, MAX_MCP_TOOL_RESPONSE_BYTES);
+        let esc_json = serde_json::to_string(&escaped).unwrap();
+        assert!(
+            esc_json.len() <= MAX_MCP_TOOL_RESPONSE_BYTES,
+            "{}",
+            esc_json.len()
+        );
+        assert!(escaped.truncated);
+        assert_eq!(escaped.stderr, "important error line");
+        assert!(escaped.stdout.starts_with("START_ESC"));
+        assert!(escaped.stdout.ends_with("\nEND_ESC"));
+        assert!(escaped.stdout.contains("truncated: omitted "));
+
+        // Multibyte UTF-8 never panics and respects 40,000 byte & char limit.
+        let mut utf8 = ExecResponse {
+            exit_code: Some(0),
+            error: None,
+            duration_ms: 99,
+            stdout: format!("HEAD🦀{}TAILäöü", "🦀ä".repeat(12_000)),
+            stderr: format!("EHEAD\"{}\nETAIL", "\\\"\n".repeat(10_000)),
+            truncated: false,
+            message: Some("M".repeat(8_000)),
+            killed_children: true,
+        };
+        cap_exec_response_for_mcp(&mut utf8, MAX_MCP_TOOL_RESPONSE_BYTES);
+        let utf8_json = serde_json::to_string(&utf8).unwrap();
+        assert!(
+            utf8_json.len() <= MAX_MCP_TOOL_RESPONSE_BYTES,
+            "{}",
+            utf8_json.len()
+        );
+        assert!(utf8_json.chars().count() <= MAX_MCP_TOOL_RESPONSE_BYTES);
+        assert!(utf8.stdout.starts_with("HEAD🦀"));
+        assert!(utf8.stdout.ends_with("TAILäöü"));
+        assert!(utf8.stderr.starts_with("EHEAD\""));
+        assert!(utf8.stderr.ends_with("\nETAIL"));
+    }
+
+    #[test]
+    fn cap_cp_response_caps_oversized_message_and_skipped_under_40k() {
+        let mut cp = CpResponse {
+            bytes: 1024,
+            error: Some(ExecErrorKind::StartFailed),
+            message: Some(format!("CP_HEAD {} CP_TAIL", "\u{0001}".repeat(20_000))),
+            files: Some(1),
+            skipped: Vec::new(),
+            skipped_total: None,
+        };
+        cap_cp_response_for_mcp(&mut cp, MAX_MCP_TOOL_RESPONSE_BYTES);
+        let encoded = serde_json::to_string(&cp).unwrap();
+        assert!(
+            encoded.len() <= MAX_MCP_TOOL_RESPONSE_BYTES,
+            "{}",
+            encoded.len()
+        );
+        assert!(encoded.chars().count() <= MAX_MCP_TOOL_RESPONSE_BYTES);
+        let msg = cp.message.as_deref().unwrap();
+        assert!(msg.starts_with("CP_HEAD "));
+        assert!(msg.ends_with(" CP_TAIL"));
+        assert_eq!(cp.skipped_total, None);
+
+        // Many skipped entries are capped at MAX_CP_SKIPPED_ENTRIES with exact skipped_total.
+        let mut many = CpResponse {
+            bytes: 8192,
+            error: None,
+            message: None,
+            files: Some(10),
+            skipped: (0..200).map(|i| format!("dir/skipped-{i}.bin")).collect(),
+            skipped_total: None,
+        };
+        cap_cp_response_for_mcp(&mut many, MAX_MCP_TOOL_RESPONSE_BYTES);
+        assert_eq!(many.skipped.len(), MAX_CP_SKIPPED_ENTRIES);
+        assert_eq!(many.skipped_total, Some(200));
+        assert!(serde_json::to_string(&many).unwrap().len() <= MAX_MCP_TOOL_RESPONSE_BYTES);
+
+        // Long skipped entries that still exceed 40,000 bytes are trimmed further while preserving skipped_total.
+        let mut huge_skipped = CpResponse {
+            bytes: 8192,
+            error: None,
+            message: None,
+            files: Some(10),
+            skipped: (0..MAX_CP_SKIPPED_ENTRIES)
+                .map(|i| format!("sub/{}-{i}.txt", "x".repeat(1200)))
+                .collect(),
+            skipped_total: None,
+        };
+        cap_cp_response_for_mcp(&mut huge_skipped, MAX_MCP_TOOL_RESPONSE_BYTES);
+        let huge_json = serde_json::to_string(&huge_skipped).unwrap();
+        assert!(
+            huge_json.len() <= MAX_MCP_TOOL_RESPONSE_BYTES,
+            "{}",
+            huge_json.len()
+        );
+        assert!(huge_skipped.skipped.len() < MAX_CP_SKIPPED_ENTRIES);
+        assert_eq!(
+            huge_skipped.skipped_total,
+            Some(MAX_CP_SKIPPED_ENTRIES as u64)
         );
     }
 }
