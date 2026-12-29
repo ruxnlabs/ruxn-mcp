@@ -188,6 +188,8 @@ fn blocking_pipe_exchange(pipe_path: &str, request: &Value) -> BackendResult<Val
 
 #[derive(Debug, Deserialize)]
 struct PipeMachine {
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     #[serde(default)]
     system: String,
@@ -201,6 +203,8 @@ struct PipeMachine {
     snapshots: Vec<PipeSnapshot>,
     #[serde(default)]
     allow_mcp: bool,
+    #[serde(default)]
+    allow_mcp_lens: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -398,10 +402,15 @@ impl WindowsGuesthouseProvider {
     pub async fn list_snapshots(&self, name: &str) -> BackendResult<Vec<SnapshotInfo>> {
         validate_identifier("target", name)?;
         let machines = self.status_machines().await?;
-        let machine = machines
-            .into_iter()
-            .find(|m| m.name == name)
+        let mut matches = machines.into_iter().filter(|m| m.name == name);
+        let machine = matches
+            .next()
             .ok_or_else(|| BackendError::NotFound(format!("VM '{name}' not found")))?;
+        if matches.next().is_some() {
+            return Err(BackendError::Conflict(format!(
+                "VM name '{name}' is ambiguous on Windows control pipe"
+            )));
+        }
         Ok(machine
             .snapshots
             .into_iter()
@@ -569,8 +578,9 @@ fn pipe_machine_to_entry(m: PipeMachine) -> GuesthouseTargetEntry {
             relay_tls: None,
             relay_tls_fp: None,
         });
+    let lens_machine_id = m.id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let target = Target {
-        id: m.name.clone(),
+        id: lens_machine_id.clone().unwrap_or_else(|| m.name.clone()),
         name: m.name,
         kind,
         state,
@@ -593,6 +603,8 @@ fn pipe_machine_to_entry(m: PipeMachine) -> GuesthouseTargetEntry {
         allow_mcp: m.allow_mcp,
         allow_mcp_exec: false,
         allow_mcp_admin: false,
+        allow_mcp_lens: m.allow_mcp_lens,
+        lens_machine_id,
         mcp_folders: Vec::new(),
         supports_local_screen: true,
     }
@@ -643,6 +655,45 @@ mod tests {
         let seen = pipe.seen.lock().await;
         assert_eq!(seen[0]["ask"], "status");
         assert_eq!(seen[0]["protocol"], 2);
+    }
+
+    #[tokio::test]
+    async fn parses_status_and_respects_allow_mcp_lens_and_id() {
+        let pipe = Arc::new(MockPipe {
+            seen: Mutex::default(),
+            reply: json!({
+                "answer": "status",
+                "protocol": 2,
+                "machines": [
+                    {
+                        "id": "win-uuid-1",
+                        "name": "work",
+                        "system": "windows",
+                        "state": "running",
+                        "allow_mcp": true,
+                        "allow_mcp_lens": false
+                    },
+                    {
+                        "name": "legacy-work",
+                        "system": "windows",
+                        "state": "running",
+                        "allow_mcp": true
+                    }
+                ],
+                "cards": []
+            }),
+        });
+        let provider = WindowsGuesthouseProvider::with_transport(pipe);
+        let entries = provider.list_all_targets().await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target.id, "win-uuid-1");
+        assert_eq!(entries[0].target.name, "work");
+        assert_eq!(entries[0].lens_machine_id.as_deref(), Some("win-uuid-1"));
+        assert_eq!(entries[0].allow_mcp_lens, Some(false));
+
+        assert_eq!(entries[1].target.id, "legacy-work");
+        assert_eq!(entries[1].lens_machine_id, None);
+        assert_eq!(entries[1].allow_mcp_lens, None);
     }
 
     #[tokio::test]

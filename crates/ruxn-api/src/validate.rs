@@ -12,6 +12,11 @@ use crate::exec::{
 use crate::input::{
     ClipboardRequest, InputAction, InputRequest, ResizeRequest, ScreenshotParams, StepRequest,
 };
+use crate::lens::{
+    LensReportRequest, LensTimelineRequest, MAX_LENS_CONTEXT_LIMIT, MAX_LENS_DURATION_LEN,
+    MAX_LENS_EVENT_ID_LEN, MAX_LENS_KIND_LEN, MAX_LENS_OFFSET, MAX_LENS_PROC_LEN,
+    MAX_LENS_RUN_ID_LEN, MAX_LENS_TIMELINE_LIMIT,
+};
 use crate::target::CreateSnapshotRequest;
 
 pub const MAX_ACTIONS_PER_CALL: usize = 64;
@@ -668,6 +673,205 @@ fn validate_relative_host_path(
                 "host_path cannot contain '.' or '..' components".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates a V1 Lens event id matching `^(?:[hg]\d+-\d+|e\d+)$`.
+pub fn validate_lens_event_id(id: &str) -> Result<(), ValidationError> {
+    if id.is_empty() || id.len() > MAX_LENS_EVENT_ID_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "event_id length must be 1..={MAX_LENS_EVENT_ID_LEN}"
+        )));
+    }
+    let bytes = id.as_bytes();
+    let valid = match bytes[0] {
+        b'e' => bytes.len() >= 2 && bytes[1..].iter().all(u8::is_ascii_digit),
+        b'h' | b'g' => match id[1..].split_once('-') {
+            Some((left, right)) => {
+                !left.is_empty()
+                    && !right.is_empty()
+                    && left.bytes().all(|b| b.is_ascii_digit())
+                    && right.bytes().all(|b| b.is_ascii_digit())
+            }
+            None => false,
+        },
+        _ => false,
+    };
+    if !valid {
+        return Err(ValidationError::Invalid(
+            "event_id must match V1 Lens format (e.g. 'h4101-1', 'g4101-1', or 'e42')".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Lens run identifier as a single safe path component.
+pub fn validate_lens_run_id(run_id: &str) -> Result<(), ValidationError> {
+    if run_id.is_empty() || run_id.len() > MAX_LENS_RUN_ID_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "run_id length must be 1..={MAX_LENS_RUN_ID_LEN}"
+        )));
+    }
+    if run_id.starts_with('-') || run_id.starts_with('.') || run_id.contains("..") {
+        return Err(ValidationError::Invalid(
+            "run_id cannot start with '-' or '.' or contain '..'".into(),
+        ));
+    }
+    if !run_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ValidationError::Invalid(
+            "run_id may contain only ASCII letters, digits, '.', '_' and '-'".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Lens event kind or dotted kind prefix (e.g. `gpu`, `gpu.vram`, `frame.presentmon`).
+pub fn validate_lens_kind(kind: &str) -> Result<(), ValidationError> {
+    if kind.is_empty() || kind.len() > MAX_LENS_KIND_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "kind length must be 1..={MAX_LENS_KIND_LEN}"
+        )));
+    }
+    if kind.starts_with('-') || kind.starts_with('.') || kind.ends_with('.') {
+        return Err(ValidationError::Invalid(
+            "kind cannot start with '-' or start/end with '.'".into(),
+        ));
+    }
+    for segment in kind.split('.') {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(ValidationError::Invalid(
+                "kind segments must be non-empty ASCII alphanumeric, '_' or '-'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a positive duration token such as `500ms`, `5s`, `2m`, `1h`.
+pub fn validate_lens_duration(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() || value.len() > MAX_LENS_DURATION_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "{field} length must be 1..={MAX_LENS_DURATION_LEN}"
+        )));
+    }
+    let split = value
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .ok_or_else(|| {
+            ValidationError::Invalid(format!(
+                "{field} must be a positive integer followed by ns, us, ms, s, m, or h"
+            ))
+        })?;
+    let (digits, unit) = value.split_at(split);
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !matches!(unit, "ns" | "us" | "ms" | "s" | "m" | "h")
+    {
+        return Err(ValidationError::Invalid(format!(
+            "{field} must be a positive integer followed by ns, us, ms, s, m, or h"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a process substring filter without flag or path hazards.
+pub fn validate_lens_proc(proc_name: &str) -> Result<(), ValidationError> {
+    if proc_name.is_empty() || proc_name.len() > MAX_LENS_PROC_LEN {
+        return Err(ValidationError::Invalid(format!(
+            "proc length must be 1..={MAX_LENS_PROC_LEN}"
+        )));
+    }
+    if proc_name.starts_with('-') {
+        return Err(ValidationError::Invalid(
+            "proc cannot start with '-'".into(),
+        ));
+    }
+    if proc_name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err(ValidationError::Invalid(
+            "proc cannot contain control characters or path separators".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_lens_timeline_request(req: &LensTimelineRequest) -> Result<(), ValidationError> {
+    if let Some(run_id) = &req.run_id {
+        validate_lens_run_id(run_id)?;
+    }
+    if let Some(kind) = &req.kind {
+        validate_lens_kind(kind)?;
+    }
+    if let Some(proc_name) = &req.proc {
+        validate_lens_proc(proc_name)?;
+    }
+    if let (Some(since), Some(until)) = (req.since_ns, req.until_ns)
+        && since > until
+    {
+        return Err(ValidationError::Invalid(
+            "since_ns cannot be greater than until_ns".into(),
+        ));
+    }
+    if let Some(around) = &req.around {
+        validate_lens_event_id(around)?;
+    }
+    if let Some(window) = &req.window {
+        if req.around.is_none() {
+            return Err(ValidationError::Invalid(
+                "window requires 'around' event_id".into(),
+            ));
+        }
+        validate_lens_duration("window", window)?;
+    }
+    if let Some(last) = &req.last {
+        if req.around.is_some() || req.since_ns.is_some() || req.until_ns.is_some() {
+            return Err(ValidationError::Invalid(
+                "last cannot be combined with around, since_ns, or until_ns".into(),
+            ));
+        }
+        validate_lens_duration("last", last)?;
+    }
+    if let Some(limit) = req.limit
+        && !(1..=MAX_LENS_TIMELINE_LIMIT).contains(&limit)
+    {
+        return Err(ValidationError::Invalid(format!(
+            "limit must be 1..={MAX_LENS_TIMELINE_LIMIT}"
+        )));
+    }
+    if let Some(offset) = req.offset
+        && offset > MAX_LENS_OFFSET
+    {
+        return Err(ValidationError::Invalid(format!(
+            "offset cannot exceed {MAX_LENS_OFFSET}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_lens_report_request(req: &LensReportRequest) -> Result<(), ValidationError> {
+    validate_lens_event_id(&req.event_id)?;
+    if let Some(run_id) = &req.run_id {
+        validate_lens_run_id(run_id)?;
+    }
+    if let Some(window) = &req.window {
+        validate_lens_duration("window", window)?;
+    }
+    if let Some(limit) = req.context_limit
+        && limit > MAX_LENS_CONTEXT_LIMIT
+    {
+        return Err(ValidationError::Invalid(format!(
+            "context_limit cannot exceed {MAX_LENS_CONTEXT_LIMIT}"
+        )));
     }
     Ok(())
 }
@@ -1496,5 +1700,114 @@ mod tests {
                 "{bad:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validates_lens_identifiers_and_requests() {
+        for ok_id in ["e1", "e42", "h4101-1", "g1840-2", "h0-0"] {
+            assert!(validate_lens_event_id(ok_id).is_ok(), "{ok_id}");
+        }
+        for bad_id in [
+            "", "e", "h1", "h1-", "h-1", "x1-1", "../e1", "--id", "e1;rm", "e1\0",
+        ] {
+            assert!(validate_lens_event_id(bad_id).is_err(), "{bad_id}");
+        }
+
+        for ok_run in ["run-001", "20261229T100000Z_abc.1", "r1"] {
+            assert!(validate_lens_run_id(ok_run).is_ok(), "{ok_run}");
+        }
+        for bad_run in [
+            "", "-run", ".hidden", "../other", "a/b", "a\\b", "run:1", "run 1",
+        ] {
+            assert!(validate_lens_run_id(bad_run).is_err(), "{bad_run}");
+        }
+
+        for ok_kind in ["gpu", "gpu.vram", "frame.presentmon", "proc.start"] {
+            assert!(validate_lens_kind(ok_kind).is_ok(), "{ok_kind}");
+        }
+        for bad_kind in [
+            "",
+            "-gpu",
+            ".gpu",
+            "gpu.",
+            "gpu..vram",
+            "gpu/vram",
+            "gpu vram",
+        ] {
+            assert!(validate_lens_kind(bad_kind).is_err(), "{bad_kind}");
+        }
+
+        for ok_dur in ["1ns", "500ms", "5s", "2m", "1h"] {
+            assert!(validate_lens_duration("window", ok_dur).is_ok(), "{ok_dur}");
+        }
+        for bad_dur in ["", "0s", "-5s", "5", "5d", "s", "01s", "5s;ls"] {
+            assert!(
+                validate_lens_duration("window", bad_dur).is_err(),
+                "{bad_dur}"
+            );
+        }
+
+        let valid_tl = LensTimelineRequest {
+            run_id: Some("run-1".into()),
+            source: Some(crate::LensEventSource::Host),
+            kind: Some("gpu.vram".into()),
+            pid: Some(4120),
+            proc: Some("Game.exe".into()),
+            gpu_context: Some(2),
+            since_ns: Some(100),
+            until_ns: Some(200),
+            around: Some("h4101-1".into()),
+            window: Some("5s".into()),
+            last: None,
+            limit: Some(50),
+            offset: Some(10),
+        };
+        assert!(validate_lens_timeline_request(&valid_tl).is_ok());
+
+        let mut inverted_range = valid_tl.clone();
+        inverted_range.since_ns = Some(300);
+        inverted_range.until_ns = Some(200);
+        assert!(validate_lens_timeline_request(&inverted_range).is_err());
+
+        let mut window_without_around = LensTimelineRequest {
+            window: Some("5s".into()),
+            ..Default::default()
+        };
+        assert!(validate_lens_timeline_request(&window_without_around).is_err());
+        window_without_around.around = Some("e1".into());
+        assert!(validate_lens_timeline_request(&window_without_around).is_ok());
+
+        let last_with_since = LensTimelineRequest {
+            last: Some("5s".into()),
+            since_ns: Some(100),
+            ..Default::default()
+        };
+        assert!(validate_lens_timeline_request(&last_with_since).is_err());
+
+        for bad_limit in [Some(0), Some(MAX_LENS_TIMELINE_LIMIT + 1)] {
+            let req = LensTimelineRequest {
+                limit: bad_limit,
+                ..Default::default()
+            };
+            assert!(validate_lens_timeline_request(&req).is_err());
+        }
+
+        let bad_proc = LensTimelineRequest {
+            proc: Some("/usr/bin/app".into()),
+            ..Default::default()
+        };
+        assert!(validate_lens_timeline_request(&bad_proc).is_err());
+
+        let valid_rep = LensReportRequest {
+            event_id: "h5201-2".into(),
+            run_id: Some("run-1".into()),
+            window: Some("5s".into()),
+            context_limit: Some(10),
+        };
+        assert!(validate_lens_report_request(&valid_rep).is_ok());
+
+        let mut over_ctx = valid_rep.clone();
+        over_ctx.context_limit = Some(MAX_LENS_CONTEXT_LIMIT + 1);
+        assert!(validate_lens_report_request(&over_ctx).is_err());
     }
 }

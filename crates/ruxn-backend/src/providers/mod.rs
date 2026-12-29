@@ -4,5 +4,6 @@ pub mod guesthouse_copy;
 pub mod guesthouse_parse;
 pub mod guesthouse_windows;
 pub mod handoff;
+pub mod lens;
 pub mod pairing;
 pub mod remoteman;

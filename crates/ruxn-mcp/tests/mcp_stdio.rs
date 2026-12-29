@@ -4,9 +4,12 @@ use async_trait::async_trait;
 use ruxn_api::{
     CapabilitiesResponse, ClipboardRequest, CpDirection, CpRequest, CpResponse,
     CreateSnapshotRequest, CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse,
-    ImageFormat, InputAction, InputRequest, InputResponse, PowerAction, PowerResponse,
-    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
-    StreamMode, StreamTokenRequest, StreamTokenResponse, Target, TargetKind, TargetState,
+    ImageFormat, InputAction, InputRequest, InputResponse, LENS_SCHEMA_VERSION, LensArtifactRef,
+    LensEvent, LensEventSource, LensNextStep, LensReportContext, LensReportRequest,
+    LensReportResponse, LensReportTiming, LensTimelineRequest, LensTimelineResponse,
+    LensTimelineSummary, PowerAction, PowerResponse, ResizeRequest, ResizeResponse, ScreenshotData,
+    ScreenshotParams, SnapshotInfo, StepRequest, StreamMode, StreamTokenRequest,
+    StreamTokenResponse, Target, TargetKind, TargetState,
 };
 use ruxn_backend::{Backend, BackendError, BackendResult, Pairing, ProviderStatus};
 use ruxn_mcp::http_access::HttpKey;
@@ -18,6 +21,8 @@ struct StubBackend {
     typed: std::sync::Mutex<Vec<InputAction>>,
     exec_calls: std::sync::Mutex<Vec<(String, ExecRequest)>>,
     cp_calls: std::sync::Mutex<Vec<(String, CpRequest)>>,
+    lens_timeline_calls: std::sync::Mutex<Vec<(String, LensTimelineRequest)>>,
+    lens_report_calls: std::sync::Mutex<Vec<(String, LensReportRequest)>>,
     /// A program that stands in for `guesthouse-vm mcp-pair`.
     pairs_with: Option<std::path::PathBuf>,
 }
@@ -181,6 +186,106 @@ impl Backend for StubBackend {
         })
     }
 
+    async fn lens_timeline(
+        &self,
+        id: &str,
+        req: LensTimelineRequest,
+    ) -> BackendResult<LensTimelineResponse> {
+        self.lens_timeline_calls
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), req.clone()));
+        let run_id = req.run_id.unwrap_or_else(|| "run-latest".into());
+        let event = LensEvent {
+            id: "h4101-1".into(),
+            ts_ns: 1_000_000,
+            guest_ts_ns: None,
+            source: req.source.unwrap_or(LensEventSource::Host),
+            vm: id.to_owned(),
+            kind: req.kind.unwrap_or_else(|| "gpu.vram".into()),
+            pid: req.pid,
+            proc: req.proc,
+            data: serde_json::json!({"used_bytes": 1024}),
+        };
+        Ok(LensTimelineResponse {
+            schema_version: LENS_SCHEMA_VERSION,
+            target_id: id.to_owned(),
+            vm: id.to_owned(),
+            run_id: run_id.clone(),
+            summary: LensTimelineSummary {
+                total_events_in_file: 1,
+                matched_events: 1,
+                returned_events: 1,
+                truncated: false,
+                time_range_ns: Some([1_000_000, 1_000_000]),
+                counts_by_kind: Default::default(),
+                counts_by_source: Default::default(),
+                redactions_applied: 0,
+            },
+            events: vec![event],
+            truncated: false,
+            warnings: vec![],
+            next: vec![LensNextStep {
+                tool: "lens_report".into(),
+                arguments: serde_json::json!({
+                    "target_id": id,
+                    "run_id": run_id,
+                    "event_id": "h4101-1",
+                }),
+                reason: "Inspect event h4101-1".into(),
+            }],
+        })
+    }
+
+    async fn lens_report(
+        &self,
+        id: &str,
+        req: LensReportRequest,
+    ) -> BackendResult<LensReportResponse> {
+        self.lens_report_calls
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), req.clone()));
+        let run_id = req.run_id.unwrap_or_else(|| "run-latest".into());
+        Ok(LensReportResponse {
+            schema_version: LENS_SCHEMA_VERSION,
+            target_id: id.to_owned(),
+            vm: id.to_owned(),
+            run_id,
+            event: LensEvent {
+                id: req.event_id.clone(),
+                ts_ns: 2_000_000,
+                guest_ts_ns: Some(2_000_100),
+                source: LensEventSource::Guest,
+                vm: id.to_owned(),
+                kind: "crash.dump".into(),
+                pid: Some(4242),
+                proc: Some("game.exe".into()),
+                data: serde_json::json!({"exit_code": 1}),
+            },
+            timing: Some(LensReportTiming {
+                run_start_ns: Some(1_000_000),
+                rel_ms: Some(1.0),
+                clock_delta_ns: Some(100),
+            }),
+            facts: Some(serde_json::json!({"summary": "process exited"})),
+            artifacts: vec![LensArtifactRef {
+                reference: format!("host-dump:{}", req.event_id),
+                kind: Some("crash.dump".into()),
+                exists: true,
+                size_bytes: Some(4096),
+                policy: "local_only".into(),
+            }],
+            symbols: None,
+            frame_diagnostics: None,
+            context: LensReportContext::default(),
+            redactions_applied: 0,
+            truncated: false,
+            warnings: vec![],
+            next: vec![],
+        })
+    }
+
     async fn open_pairing(&self, id: &str, seconds: u64) -> BackendResult<Pairing> {
         Pairing::open(self.pairs_with.as_deref(), id, seconds).await
     }
@@ -190,6 +295,7 @@ impl Backend for StubBackend {
             backend_name: "stub".into(),
             guesthouse_vm: None,
             remoteman_ctl: None,
+            lens_cli: None,
             remoteman_hosts: 1,
             guesthouse_machines: 0,
             endpoint: None,
@@ -218,7 +324,7 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 16);
     for expected in [
         "list_targets",
         "create_throwaway",
@@ -232,6 +338,8 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         "gpu_share",
         "exec",
         "cp",
+        "lens_timeline",
+        "lens_report",
         "secure_input",
         "pair_device",
     ] {
@@ -258,6 +366,48 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
         .unwrap();
     assert!(cp_desc.contains("120000 ms"), "{cp_desc}");
     assert!(cp_desc.contains("600000 ms"), "{cp_desc}");
+
+    let lens_tl_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "lens_timeline")
+        .unwrap();
+    let lens_tl_desc = lens_tl_tool["description"].as_str().unwrap();
+    assert!(lens_tl_desc.contains("Read-only"), "{lens_tl_desc}");
+    assert!(lens_tl_desc.contains("Off by default"), "{lens_tl_desc}");
+    assert!(lens_tl_desc.contains("possible_causes"), "{lens_tl_desc}");
+    assert!(lens_tl_desc.contains("lens_report"), "{lens_tl_desc}");
+    let lens_tl_props = lens_tl_tool["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(lens_tl_props.contains_key("target_id"));
+    assert!(lens_tl_props.contains_key("run_id"));
+    assert!(!lens_tl_props.contains_key("events"));
+    assert!(!lens_tl_props.contains_key("store"));
+    assert!(!lens_tl_props.contains_key("pdb_path"));
+    assert!(!lens_tl_props.contains_key("command"));
+
+    let lens_rep_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "lens_report")
+        .unwrap();
+    let lens_rep_desc = lens_rep_tool["description"].as_str().unwrap();
+    assert!(lens_rep_desc.contains("Read-only"), "{lens_rep_desc}");
+    assert!(lens_rep_desc.contains("Off by default"), "{lens_rep_desc}");
+    assert!(lens_rep_desc.contains("possible_causes"), "{lens_rep_desc}");
+    assert!(lens_rep_desc.contains("lens_timeline"), "{lens_rep_desc}");
+    let lens_rep_props = lens_rep_tool["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(lens_rep_props.contains_key("target_id"));
+    assert!(lens_rep_props.contains_key("event_id"));
+    assert!(!lens_rep_props.contains_key("events"));
+    assert!(!lens_rep_props.contains_key("artifacts_dir"));
+    assert!(!lens_rep_props.contains_key("pdb_path"));
+    assert!(!lens_rep_props.contains_key("lenient"));
 
     let shot = server
         .handle_line(
@@ -358,13 +508,94 @@ async fn mcp_server_lists_all_its_tools_and_dispatches_calls() {
     .await;
     assert_eq!(cp_down["bytes"], 456);
 
-    let exec_calls = backend.exec_calls.lock().unwrap();
-    assert_eq!(exec_calls[0].0, "mini");
-    assert_eq!(exec_calls[1].0, "alias-vm");
-    assert!(exec_calls[1].1.admin);
-    let cp_calls = backend.cp_calls.lock().unwrap();
-    assert_eq!(cp_calls[0].0, "mini");
-    assert_eq!(cp_calls[1].0, "alias-vm");
+    {
+        let exec_calls = backend.exec_calls.lock().unwrap();
+        assert_eq!(exec_calls[0].0, "mini");
+        assert_eq!(exec_calls[1].0, "alias-vm");
+        assert!(exec_calls[1].1.admin);
+        let cp_calls = backend.cp_calls.lock().unwrap();
+        assert_eq!(cp_calls[0].0, "mini");
+        assert_eq!(cp_calls[1].0, "alias-vm");
+    }
+
+    // lens_timeline with target_id and with vm alias
+    let tl_primary = call_tool(
+        &server,
+        "lens_timeline",
+        serde_json::json!({
+            "target_id": "mini",
+            "kind": "gpu.vram",
+            "limit": 25
+        }),
+    )
+    .await;
+    assert_eq!(tl_primary["schema_version"], LENS_SCHEMA_VERSION);
+    assert_eq!(tl_primary["target_id"], "mini");
+    assert_eq!(tl_primary["events"][0]["id"], "h4101-1");
+
+    let tl_alias = call_tool(
+        &server,
+        "lens_timeline",
+        serde_json::json!({
+            "vm": "alias-vm",
+            "run_id": "run-42",
+            "source": "guest",
+            "last": "5s"
+        }),
+    )
+    .await;
+    assert_eq!(tl_alias["target_id"], "alias-vm");
+    assert_eq!(tl_alias["run_id"], "run-42");
+
+    // lens_report with target_id/event_id and with vm/id aliases
+    let rep_primary = call_tool(
+        &server,
+        "lens_report",
+        serde_json::json!({
+            "target_id": "mini",
+            "event_id": "h4101-1",
+            "context_limit": 5
+        }),
+    )
+    .await;
+    assert_eq!(rep_primary["schema_version"], LENS_SCHEMA_VERSION);
+    assert_eq!(rep_primary["target_id"], "mini");
+    assert_eq!(rep_primary["event"]["id"], "h4101-1");
+
+    let rep_alias = call_tool(
+        &server,
+        "lens_report",
+        serde_json::json!({
+            "vm": "alias-vm",
+            "id": "g4101-2",
+            "run_id": "run-42",
+            "window": "500ms"
+        }),
+    )
+    .await;
+    assert_eq!(rep_alias["target_id"], "alias-vm");
+    assert_eq!(rep_alias["run_id"], "run-42");
+    assert_eq!(rep_alias["event"]["id"], "g4101-2");
+
+    let tl_calls = backend.lens_timeline_calls.lock().unwrap();
+    assert_eq!(tl_calls.len(), 2);
+    assert_eq!(tl_calls[0].0, "mini");
+    assert_eq!(tl_calls[0].1.kind.as_deref(), Some("gpu.vram"));
+    assert_eq!(tl_calls[0].1.limit, Some(25));
+    assert_eq!(tl_calls[1].0, "alias-vm");
+    assert_eq!(tl_calls[1].1.run_id.as_deref(), Some("run-42"));
+    assert_eq!(tl_calls[1].1.source, Some(LensEventSource::Guest));
+    assert_eq!(tl_calls[1].1.last.as_deref(), Some("5s"));
+
+    let rep_calls = backend.lens_report_calls.lock().unwrap();
+    assert_eq!(rep_calls.len(), 2);
+    assert_eq!(rep_calls[0].0, "mini");
+    assert_eq!(rep_calls[0].1.event_id, "h4101-1");
+    assert_eq!(rep_calls[0].1.context_limit, Some(5));
+    assert_eq!(rep_calls[1].0, "alias-vm");
+    assert_eq!(rep_calls[1].1.event_id, "g4101-2");
+    assert_eq!(rep_calls[1].1.run_id.as_deref(), Some("run-42"));
+    assert_eq!(rep_calls[1].1.window.as_deref(), Some("500ms"));
 }
 
 async fn http(port: u16, host: &str, request: &str) -> String {

@@ -521,6 +521,7 @@ fn parse_list_json_never_escalates_from_meta_and_discards_host_paths() {
         allow_mcp: false,
         allow_mcp_exec: false,
         allow_mcp_admin: false,
+        allow_mcp_lens: None,
         mcp_folders: vec![],
         remote_view_port: None,
         remote_view_fingerprint: None,
@@ -1908,4 +1909,177 @@ async fn list_snapshots_prefers_json_and_falls_back_to_text() {
     assert_eq!(via_txt.len(), 1);
     assert_eq!(via_txt[0].name, "clean");
     assert_eq!(via_txt[0].tag.as_deref(), Some("snap-1"));
+}
+
+#[tokio::test]
+async fn windows_lens_enforces_allow_mcp_lens_and_requires_stable_machine_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = root.join("store");
+    for (vm_name, vm_id) in [
+        ("win-denied", "win-uuid-denied"),
+        ("win-legacy", "win-legacy"),
+        ("win-ok", "win-uuid-ok"),
+    ] {
+        let vm_dir = store.join("vms").join(vm_name);
+        let run_dir = vm_dir.join("runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            vm_dir.join("config.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "vm": vm_name,
+                "vm_id": vm_id,
+                "enabled": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            run_dir.join("run.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_id": "run-1",
+                "vm": vm_name,
+                "vm_id": vm_id,
+                "started_ts_ns": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(run_dir.join("events.jsonl"), "").unwrap();
+    }
+    let fake_cli = root.join("fake-lens");
+    std::fs::write(&fake_cli, "stub").unwrap();
+
+    struct MockWinLensPipe {
+        status: serde_json::Value,
+        seen: tokio::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait]
+    impl ControlPipeTransport for MockWinLensPipe {
+        fn pipe_label(&self) -> String {
+            "mock-win-lens".into()
+        }
+
+        async fn ask(&self, req: serde_json::Value) -> BackendResult<serde_json::Value> {
+            self.seen.lock().await.push(req.clone());
+            match req["ask"].as_str() {
+                Some("status") => Ok(self.status.clone()),
+                Some("stop") => Ok(serde_json::json!({"answer": "ok"})),
+                _ => Ok(serde_json::json!({"answer": "refused", "reason": "unexpected"})),
+            }
+        }
+    }
+
+    let pipe = std::sync::Arc::new(MockWinLensPipe {
+        seen: tokio::sync::Mutex::default(),
+        status: serde_json::json!({
+            "answer": "status",
+            "protocol": 2,
+            "machines": [
+                {
+                    "id": "win-uuid-denied",
+                    "name": "win-denied",
+                    "system": "windows",
+                    "state": "running",
+                    "allow_mcp": true,
+                    "allow_mcp_lens": false
+                },
+                {
+                    "name": "win-legacy",
+                    "system": "windows",
+                    "state": "running",
+                    "allow_mcp": true
+                },
+                {
+                    "id": "win-uuid-ok",
+                    "name": "win-ok",
+                    "system": "windows",
+                    "state": "running",
+                    "allow_mcp": true,
+                    "allow_mcp_lens": true,
+                    "snapshots": [{"id": 7, "label": "clean", "taken": 1700000000}]
+                },
+                {
+                    "id": "win-uuid-collider",
+                    "name": "win-uuid-ok",
+                    "system": "windows",
+                    "state": "running",
+                    "allow_mcp": true,
+                    "allow_mcp_lens": false,
+                    "snapshots": [{"id": 99, "label": "foreign-snap", "taken": 1700000001}]
+                }
+            ],
+            "cards": []
+        }),
+    });
+
+    let backend = LocalBackend::with_all_providers(
+        GuesthouseProvider::with_paths(None, None),
+        WindowsGuesthouseProvider::with_transport(pipe.clone()),
+        RemotemanProvider::with_paths(root.join("rm"), root.join("hosts.json")),
+        None,
+        Duration::from_secs(60),
+    )
+    .with_lens_provider(ruxn_backend::providers::lens::LensProvider::with_paths(
+        Some(fake_cli),
+        Some(store),
+    ));
+
+    let targets = backend.list_targets().await.unwrap();
+    let denied = targets.iter().find(|t| t.name == "win-denied").unwrap();
+    assert!(!denied.capabilities.iter().any(|c| c == "lens_timeline"));
+    let legacy = targets.iter().find(|t| t.name == "win-legacy").unwrap();
+    assert!(!legacy.capabilities.iter().any(|c| c == "lens_timeline"));
+    let ok = targets.iter().find(|t| t.name == "win-ok").unwrap();
+    assert_eq!(ok.id, "win-uuid-ok");
+    assert!(ok.capabilities.iter().any(|c| c == "lens_timeline"));
+    assert!(ok.capabilities.iter().any(|c| c == "lens_report"));
+
+    // Existing name-based Windows pipe operations must keep working when `id != name`, never
+    // confuse a colliding name/id across VMs, and return canonical `target_id`.
+    let snaps_by_id = backend.list_snapshots("win-uuid-ok").await.unwrap();
+    assert_eq!(snaps_by_id.len(), 1);
+    assert_eq!(snaps_by_id[0].name, "clean");
+    let snaps_by_name = backend.list_snapshots("win-ok").await.unwrap();
+    assert_eq!(snaps_by_name.len(), 1);
+    assert_eq!(snaps_by_name[0].name, "clean");
+    let snaps_collider = backend.list_snapshots("win-uuid-collider").await.unwrap();
+    assert_eq!(snaps_collider.len(), 1);
+    assert_eq!(snaps_collider[0].name, "foreign-snap");
+
+    let power = backend
+        .power_target("win-uuid-ok", PowerAction::Stop)
+        .await
+        .unwrap();
+    assert_eq!(power.target_id, "win-uuid-ok");
+    let stop_req = pipe
+        .seen
+        .lock()
+        .await
+        .iter()
+        .find(|r| r["ask"] == "stop")
+        .cloned()
+        .expect("stop pipe request");
+    assert_eq!(stop_req["name"], "win-ok");
+
+    let denied_err = backend
+        .lens_timeline("win-denied", ruxn_api::LensTimelineRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied_err, BackendError::Forbidden(_)),
+        "expected Forbidden for allow_mcp_lens=false on Windows: {denied_err:?}"
+    );
+
+    let legacy_err = backend
+        .lens_timeline("win-legacy", ruxn_api::LensTimelineRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(legacy_err, BackendError::NotSupported(_)),
+        "expected NotSupported for Windows VM without stable id: {legacy_err:?}"
+    );
 }

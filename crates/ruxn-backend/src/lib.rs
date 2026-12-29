@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use ruxn_api::{
     CapabilitiesResponse, ClipboardRequest, CpRequest, CpResponse, CreateSnapshotRequest,
     CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse, InputRequest, InputResponse,
-    PowerAction, PowerResponse, ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams,
-    SnapshotInfo, StepRequest, StreamTokenRequest, StreamTokenResponse, Target, ValidationError,
+    LensReportRequest, LensReportResponse, LensTimelineRequest, LensTimelineResponse, PowerAction,
+    PowerResponse, ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo,
+    StepRequest, StreamTokenRequest, StreamTokenResponse, Target, ValidationError,
 };
 
 pub use http::HttpFleetBackend;
@@ -56,6 +57,7 @@ pub struct ProviderStatus {
     pub backend_name: String,
     pub guesthouse_vm: Option<String>,
     pub remoteman_ctl: Option<String>,
+    pub lens_cli: Option<String>,
     pub remoteman_hosts: usize,
     pub guesthouse_machines: usize,
     pub endpoint: Option<String>,
@@ -73,11 +75,16 @@ impl ProviderStatus {
             .as_deref()
             .map(|p| format!("remoteman-ctl={p}"))
             .unwrap_or_else(|| "remoteman-ctl=missing".to_owned());
+        let lens = self
+            .lens_cli
+            .as_deref()
+            .map(|p| format!("lens={p}"))
+            .unwrap_or_else(|| "lens=missing".to_owned());
         if let Some(ep) = &self.endpoint {
             format!("backend={} endpoint={ep}", self.backend_name)
         } else {
             format!(
-                "backend={} {gh} {rm} paired_hosts={}",
+                "backend={} {gh} {rm} {lens} paired_hosts={}",
                 self.backend_name, self.remoteman_hosts
             )
         }
@@ -141,6 +148,24 @@ pub trait Backend: Send + Sync {
     async fn cp_target(&self, id: &str, _req: CpRequest) -> BackendResult<CpResponse> {
         Err(BackendError::NotSupported(format!(
             "cp is not supported for target '{id}'"
+        )))
+    }
+    async fn lens_timeline(
+        &self,
+        id: &str,
+        _req: LensTimelineRequest,
+    ) -> BackendResult<LensTimelineResponse> {
+        Err(BackendError::NotSupported(format!(
+            "lens_timeline is not supported for target '{id}'"
+        )))
+    }
+    async fn lens_report(
+        &self,
+        id: &str,
+        _req: LensReportRequest,
+    ) -> BackendResult<LensReportResponse> {
+        Err(BackendError::NotSupported(format!(
+            "lens_report is not supported for target '{id}'"
         )))
     }
     /// Opens pairing for a target's remote view and holds it. Only a backend on the computer the

@@ -2,12 +2,14 @@
 
 pub mod exec;
 pub mod input;
+pub mod lens;
 pub mod redact;
 pub mod target;
 pub mod validate;
 
 pub use exec::*;
 pub use input::*;
+pub use lens::*;
 pub use redact::*;
 pub use target::*;
 pub use validate::*;

@@ -21,6 +21,7 @@ pub struct GuesthouseMachineMeta {
     pub allow_mcp: bool,
     pub allow_mcp_exec: bool,
     pub allow_mcp_admin: bool,
+    pub allow_mcp_lens: Option<bool>,
     pub mcp_folders: Vec<McpFolderSummary>,
     pub remote_view_port: Option<u16>,
     pub remote_view_fingerprint: Option<String>,
@@ -33,6 +34,10 @@ pub struct GuesthouseTargetEntry {
     pub allow_mcp: bool,
     pub allow_mcp_exec: bool,
     pub allow_mcp_admin: bool,
+    pub allow_mcp_lens: Option<bool>,
+    /// Stable Guesthouse machine id used to bind Lens runs across VM renames/switches.
+    /// `None` when the host provider only identifies VMs by mutable name (e.g. legacy Windows pipe).
+    pub lens_machine_id: Option<String>,
     pub mcp_folders: Vec<McpFolderSummary>,
     pub supports_local_screen: bool,
 }
@@ -58,6 +63,8 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         allow_mcp_exec: bool,
         #[serde(default)]
         allow_mcp_admin: bool,
+        #[serde(default)]
+        allow_mcp_lens: Option<bool>,
         #[serde(default)]
         mcp_folders: Option<Vec<MachineFolderDoc>>,
         #[serde(default)]
@@ -115,6 +122,7 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         allow_mcp: m.allow_mcp,
         allow_mcp_exec: m.allow_mcp_exec,
         allow_mcp_admin: m.allow_mcp_admin,
+        allow_mcp_lens: m.allow_mcp_lens,
         mcp_folders,
         remote_view_port: rv_port,
         remote_view_fingerprint: fp,
@@ -153,6 +161,8 @@ pub fn parse_list_json_output(
         allow_mcp_exec: Option<bool>,
         #[serde(default)]
         allow_mcp_admin: Option<bool>,
+        #[serde(default)]
+        allow_mcp_lens: Option<bool>,
         #[serde(default)]
         mcp_folders: Option<Vec<McpFolderSummary>>,
         #[serde(default)]
@@ -214,6 +224,9 @@ pub fn parse_list_json_output(
             let allow_mcp_admin = row
                 .allow_mcp_admin
                 .unwrap_or_else(|| meta.is_some_and(|m| m.allow_mcp_admin));
+            let allow_mcp_lens = row
+                .allow_mcp_lens
+                .or_else(|| meta.and_then(|m| m.allow_mcp_lens));
             let mcp_folders = row
                 .mcp_folders
                 .unwrap_or_else(|| meta.map(|m| m.mcp_folders.clone()).unwrap_or_default());
@@ -224,21 +237,19 @@ pub fn parse_list_json_output(
                 state,
                 os: Some(kind_os(kind).into()),
                 display: None,
-                capabilities: vec![
-                    "lifecycle".into(),
-                    "throwaway".into(),
-                    "snapshots".into(),
-                    "gpu_share".into(),
-                ],
+                capabilities: default_target_capabilities(),
                 mcp_folders: mcp_folders.clone(),
                 gpu_share: None,
             };
+            let lens_machine_id = (!target.id.is_empty()).then(|| target.id.clone());
             GuesthouseTargetEntry {
                 target,
                 endpoint,
                 allow_mcp,
                 allow_mcp_exec,
                 allow_mcp_admin,
+                allow_mcp_lens,
+                lens_machine_id,
                 mcp_folders,
                 supports_local_screen: true,
             }
@@ -296,12 +307,7 @@ pub fn parse_list_output(
                 state,
                 os: Some(kind_os(kind).into()),
                 display: None,
-                capabilities: vec![
-                    "lifecycle".into(),
-                    "throwaway".into(),
-                    "snapshots".into(),
-                    "gpu_share".into(),
-                ],
+                capabilities: default_target_capabilities(),
                 mcp_folders: meta_map
                     .get(id)
                     .map(|m| m.mcp_folders.clone())
@@ -523,4 +529,13 @@ pub fn kind_os(kind: TargetKind) -> &'static str {
         TargetKind::Android => "android",
         TargetKind::Host => "host",
     }
+}
+
+fn default_target_capabilities() -> Vec<String> {
+    vec![
+        "lifecycle".into(),
+        "throwaway".into(),
+        "snapshots".into(),
+        "gpu_share".into(),
+    ]
 }

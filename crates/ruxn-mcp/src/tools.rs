@@ -6,8 +6,9 @@ use base64::Engine;
 use ruxn_api::{
     ClipboardRequest, CoordSpace, CpDirection, CpRequest, CreateSnapshotRequest,
     CreateTargetRequest, ExecRedactor, ExecRequest, ImageFormat, InputAction, InputRequest,
-    PowerAction, ResizeRequest, ScreenshotData, ScreenshotParams, StepRequest, StreamMode,
-    StreamTokenRequest, scrub_env_api_key,
+    LensEventSource, LensReportRequest, LensTimelineRequest, PowerAction, ResizeRequest,
+    ScreenshotData, ScreenshotParams, StepRequest, StreamMode, StreamTokenRequest,
+    sanitize_diagnostic_text, scrub_env_api_key,
 };
 use ruxn_backend::{Backend, BackendError};
 use schemars::{JsonSchema, schema_for};
@@ -209,6 +210,73 @@ struct CpArgs {
     wait_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LensTimelineArgs {
+    /// Authorized VM target id or unique name (alias: `vm`).
+    #[serde(alias = "vm")]
+    target_id: String,
+    /// Specific Lens run id belonging to this target. Omit to inspect the latest run.
+    #[serde(default)]
+    run_id: Option<String>,
+    /// Filter by event source (`host` or `guest`).
+    #[serde(default)]
+    source: Option<LensEventSource>,
+    /// Filter by dotted event kind or prefix (e.g. `gpu.vram`, `gpu`, `crash.dump`).
+    #[serde(default)]
+    kind: Option<String>,
+    /// Filter by guest process ID.
+    #[serde(default)]
+    pid: Option<u64>,
+    /// Case-insensitive substring filter on process name.
+    #[serde(default)]
+    proc: Option<String>,
+    /// Filter `gpu.present` events by GPU context id.
+    #[serde(default)]
+    gpu_context: Option<u64>,
+    /// Inclusive start timestamp in host nanoseconds.
+    #[serde(default)]
+    since_ns: Option<u64>,
+    /// Inclusive end timestamp in host nanoseconds.
+    #[serde(default)]
+    until_ns: Option<u64>,
+    /// Center the timeline window around a specific event id (e.g. `h4101-18`).
+    #[serde(default)]
+    around: Option<String>,
+    /// Time window duration around `around` (e.g. `500ms`, `5s`, `2m`).
+    #[serde(default)]
+    window: Option<String>,
+    /// Trailing window duration ending at the last event (e.g. `5s`, `30s`).
+    #[serde(default)]
+    last: Option<String>,
+    /// Maximum number of events to return (1..=500, default 100).
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Number of matching events to skip (0..=100000, default 0).
+    #[serde(default)]
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LensReportArgs {
+    /// Authorized VM target id or unique name (alias: `vm`).
+    #[serde(alias = "vm")]
+    target_id: String,
+    /// Event id within the run (e.g. `h5201-2`, `g4101-1`, `e42`; alias: `id`).
+    #[serde(alias = "id")]
+    event_id: String,
+    /// Specific Lens run id belonging to this target. Omit to inspect the latest run.
+    #[serde(default)]
+    run_id: Option<String>,
+    /// Context time window around the event (e.g. `500ms`, `5s`).
+    #[serde(default)]
+    window: Option<String>,
+    /// Maximum context events before and after the event (0..=50, default 10).
+    #[serde(default)]
+    context_limit: Option<u32>,
+}
+
 pub(crate) fn schema_json<T: JsonSchema>() -> Value {
     let mut s = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"}));
     if let Some(obj) = s.as_object_mut() {
@@ -278,6 +346,16 @@ pub fn list_tool_definitions() -> Vec<Value> {
             "cp",
             "Copy a single file, or with recursive=true a directory tree, between an allowlisted host folder and a running VM (direction: upload copies host->guest and requires read/read_write mode; download copies guest->host and requires write/read_write mode). host_path is relative to the allowlisted folder ('.' is allowed only for recursive upload with a concrete guest_path without a trailing '/' or '\\'; recursive download never overwrites an existing host_path). Folder mode and hidden-file policy apply to the entire tree; symlinks and special files are refused. Default timeout is 120000 ms (max 600000 ms). Set wait_ms (max 600000) after starting a VM to wait until it answers.",
             schema_json::<CpArgs>(),
+        ),
+        tool_def(
+            "lens_timeline",
+            "Read-only timeline query over a VM's recorded Lens events. Off by default; requires explicit per-VM opt-in (MCP control enabled and Lens recording enabled for the target) and is strictly scoped to the authorized target and its own runs. Returns bounded V1 event facts (no possible_causes, no raw dumps, no host paths; response capped at 128 KiB). Limit defaults to 100 (max 500, offset max 100000). Follow up interesting events by calling lens_report with the returned target_id, run_id, and event_id.",
+            schema_json::<LensTimelineArgs>(),
+        ),
+        tool_def(
+            "lens_report",
+            "Read-only detailed V1 fact report for a single Lens event within an authorized VM run. Off by default; requires explicit per-VM opt-in and is strictly scoped to the authorized target and its own runs. Returns bounded V1 facts, timing, sanitized artifact metadata (no raw dumps or host paths), optional symbol/frame diagnostics, and surrounding context without possible_causes (response capped at 128 KiB). context_limit defaults to 10 events before and after (max 50). Pass target_id, run_id, and event_id returned by lens_timeline.",
+            schema_json::<LensReportArgs>(),
         ),
     ]
 }
@@ -519,6 +597,57 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                 Err(e) => ToolResult::err(sanitize_cp_error(&e)),
             };
         }
+        "lens_timeline" => {
+            let a: LensTimelineArgs = match parse_lens_args(args) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match backend
+                .lens_timeline(
+                    &a.target_id,
+                    LensTimelineRequest {
+                        run_id: a.run_id,
+                        source: a.source,
+                        kind: a.kind,
+                        pid: a.pid,
+                        proc: a.proc,
+                        gpu_context: a.gpu_context,
+                        since_ns: a.since_ns,
+                        until_ns: a.until_ns,
+                        around: a.around,
+                        window: a.window,
+                        last: a.last,
+                        limit: a.limit,
+                        offset: a.offset,
+                    },
+                )
+                .await
+            {
+                Ok(r) => ToolResult::text(json!(r)),
+                Err(e) => ToolResult::err(sanitize_lens_error(&e)),
+            };
+        }
+        "lens_report" => {
+            let a: LensReportArgs = match parse_lens_args(args) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match backend
+                .lens_report(
+                    &a.target_id,
+                    LensReportRequest {
+                        event_id: a.event_id,
+                        run_id: a.run_id,
+                        window: a.window,
+                        context_limit: a.context_limit,
+                    },
+                )
+                .await
+            {
+                Ok(r) => ToolResult::text(json!(r)),
+                Err(e) => ToolResult::err(sanitize_lens_error(&e)),
+            };
+        }
         other => return ToolResult::err(format!("unknown tool '{other}'")),
     };
     res.unwrap_or_else(|e| ToolResult::err(sanitize_error(&e)))
@@ -527,6 +656,14 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolResult> {
     let val = if args.is_null() { json!({}) } else { args };
     serde_json::from_value(val).map_err(|e| ToolResult::err(format!("invalid arguments: {e}")))
+}
+
+fn parse_lens_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolResult> {
+    let val = if args.is_null() { json!({}) } else { args };
+    serde_json::from_value(val).map_err(|e| {
+        let safe = sanitize_diagnostic_text(&e.to_string(), &[], &[]);
+        ToolResult::err(format!("invalid arguments: {safe}"))
+    })
 }
 
 /// Parses `ExecArgs` field-by-field with strictly static error messages so no argument value
@@ -829,33 +966,49 @@ fn parse_cp_args(args: Value) -> Result<CpArgs, ToolResult> {
     })
 }
 
+fn error_variant_parts(err: &BackendError) -> (&'static str, &str) {
+    match err {
+        BackendError::NotSupported(m) => ("not supported", m.as_str()),
+        BackendError::NotFound(m) => ("not found", m.as_str()),
+        BackendError::Forbidden(m) => ("forbidden", m.as_str()),
+        BackendError::InvalidInput(m) => ("invalid input", m.as_str()),
+        BackendError::Conflict(m) => ("conflict", m.as_str()),
+        BackendError::Timeout(m) => ("timeout", m.as_str()),
+        BackendError::Transport(m) => ("transport error", m.as_str()),
+        BackendError::Provider(m) => ("provider error", m.as_str()),
+    }
+}
+
 pub(crate) fn sanitize_error(err: &BackendError) -> String {
     sanitize_exec_error(err, &ExecRedactor::empty())
+}
+
+/// Sanitizes Lens backend errors at the MCP boundary so host paths, secrets, and control
+/// characters cannot reach MCP clients even from custom or remote backends.
+fn sanitize_lens_error(err: &BackendError) -> String {
+    let (variant_prefix, inner) = error_variant_parts(err);
+    let safe = sanitize_diagnostic_text(inner, &[], &[]);
+    if safe.is_empty() {
+        format!("{variant_prefix}: lens request failed")
+    } else {
+        format!("{variant_prefix}: {safe}")
+    }
 }
 
 /// Sanitizes `cp` backend errors so absolute/relative host paths from untrusted peers or custom
 /// backends cannot reach MCP clients while preserving clean non-path diagnostics and known static
 /// upgrade/validation messages.
 fn sanitize_cp_error(err: &BackendError) -> String {
-    let (variant_prefix, inner, fallback) = match err {
-        BackendError::NotSupported(m) => (
-            "not supported",
-            m.as_str(),
-            "copy is not supported (<redacted>)",
-        ),
-        BackendError::NotFound(m) => (
-            "not found",
-            m.as_str(),
-            "copy target not found (<redacted>)",
-        ),
-        BackendError::Forbidden(m) => ("forbidden", m.as_str(), "copy denied (<redacted>)"),
-        BackendError::InvalidInput(m) => {
-            ("invalid input", m.as_str(), "copy rejected (<redacted>)")
-        }
-        BackendError::Conflict(m) => ("conflict", m.as_str(), "copy failed (<redacted>)"),
-        BackendError::Timeout(m) => ("timeout", m.as_str(), "copy timed out (<redacted>)"),
-        BackendError::Transport(m) => ("transport error", m.as_str(), "copy failed (<redacted>)"),
-        BackendError::Provider(m) => ("provider error", m.as_str(), "copy failed (<redacted>)"),
+    let (variant_prefix, inner) = error_variant_parts(err);
+    let fallback = match err {
+        BackendError::NotSupported(_) => "copy is not supported (<redacted>)",
+        BackendError::NotFound(_) => "copy target not found (<redacted>)",
+        BackendError::Forbidden(_) => "copy denied (<redacted>)",
+        BackendError::InvalidInput(_) => "copy rejected (<redacted>)",
+        BackendError::Conflict(_) => "copy failed (<redacted>)",
+        BackendError::Timeout(_) => "copy timed out (<redacted>)",
+        BackendError::Transport(_) => "copy failed (<redacted>)",
+        BackendError::Provider(_) => "copy failed (<redacted>)",
     };
     if inner.starts_with("target '")
         && inner.ends_with("' is a physical/remote host without Guesthouse guest agent support")
@@ -891,16 +1044,7 @@ fn sanitize_exec_error(err: &BackendError, redactor: &ExecRedactor) -> String {
 /// or `env` was supplied on `exec`, so zero runtime bytes from backend errors, VM names, `env`,
 /// `RUXN_API_KEY`, or `stdin` can ever be echoed.
 fn sanitize_exec_sensitive_error(err: &BackendError) -> String {
-    let (variant_prefix, inner) = match err {
-        BackendError::NotSupported(m) => ("not supported", m.as_str()),
-        BackendError::NotFound(m) => ("not found", m.as_str()),
-        BackendError::Forbidden(m) => ("forbidden", m.as_str()),
-        BackendError::InvalidInput(m) => ("invalid input", m.as_str()),
-        BackendError::Conflict(m) => ("conflict", m.as_str()),
-        BackendError::Timeout(m) => ("timeout", m.as_str()),
-        BackendError::Transport(m) => ("transport error", m.as_str()),
-        BackendError::Provider(m) => ("provider error", m.as_str()),
-    };
+    let (variant_prefix, inner) = error_variant_parts(err);
     let canonical = canonical_static_exec_error(inner).unwrap_or(match err {
         BackendError::NotSupported(_) => "exec is not supported (<redacted>)",
         BackendError::NotFound(_) => "exec target not found (<redacted>)",
@@ -1061,5 +1205,184 @@ mod tests {
                 assert!(!schema["required"].to_string().contains(field), "{schema}");
             }
         }
+    }
+
+    #[test]
+    fn lens_tool_definitions_and_schemas_stay_strict_and_hide_host_paths() {
+        let tools = list_tool_definitions();
+        let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+
+        let timeline = tool("lens_timeline");
+        let timeline_desc = timeline["description"].as_str().unwrap();
+        assert!(timeline_desc.contains("Read-only"), "{timeline_desc}");
+        assert!(timeline_desc.contains("Off by default"), "{timeline_desc}");
+        assert!(timeline_desc.contains("possible_causes"), "{timeline_desc}");
+        assert!(timeline_desc.contains("100"), "{timeline_desc}");
+        assert!(timeline_desc.contains("500"), "{timeline_desc}");
+        assert!(timeline_desc.contains("lens_report"), "{timeline_desc}");
+        assert!(timeline_desc.contains("target_id"), "{timeline_desc}");
+        assert!(timeline_desc.contains("run_id"), "{timeline_desc}");
+        assert!(timeline_desc.contains("event_id"), "{timeline_desc}");
+
+        let report = tool("lens_report");
+        let report_desc = report["description"].as_str().unwrap();
+        assert!(report_desc.contains("Read-only"), "{report_desc}");
+        assert!(report_desc.contains("Off by default"), "{report_desc}");
+        assert!(report_desc.contains("possible_causes"), "{report_desc}");
+        assert!(report_desc.contains("10"), "{report_desc}");
+        assert!(report_desc.contains("50"), "{report_desc}");
+        assert!(report_desc.contains("lens_timeline"), "{report_desc}");
+
+        let timeline_schema = &timeline["inputSchema"];
+        let timeline_props = timeline_schema["properties"].as_object().unwrap();
+        for expected in [
+            "target_id",
+            "run_id",
+            "source",
+            "kind",
+            "pid",
+            "proc",
+            "gpu_context",
+            "since_ns",
+            "until_ns",
+            "around",
+            "window",
+            "last",
+            "limit",
+            "offset",
+        ] {
+            assert!(
+                timeline_props.contains_key(expected),
+                "lens_timeline schema missing '{expected}'"
+            );
+        }
+        assert_eq!(timeline_props.len(), 14);
+        assert_eq!(timeline_schema["required"], json!(["target_id"]));
+        assert_eq!(timeline_schema["additionalProperties"], json!(false));
+
+        let report_schema = &report["inputSchema"];
+        let report_props = report_schema["properties"].as_object().unwrap();
+        for expected in ["target_id", "event_id", "run_id", "window", "context_limit"] {
+            assert!(
+                report_props.contains_key(expected),
+                "lens_report schema missing '{expected}'"
+            );
+        }
+        assert_eq!(report_props.len(), 5);
+        let mut report_required: Vec<&str> = report_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        report_required.sort_unstable();
+        assert_eq!(report_required, vec!["event_id", "target_id"]);
+        assert_eq!(report_schema["additionalProperties"], json!(false));
+
+        for (name, props) in [
+            ("lens_timeline", timeline_props),
+            ("lens_report", report_props),
+        ] {
+            for forbidden in [
+                "events",
+                "events_path",
+                "store",
+                "store_dir",
+                "artifacts_dir",
+                "pdb_path",
+                "pdb_paths",
+                "command",
+                "lenient",
+                "host_path",
+                "local_path",
+                "data_dir",
+            ] {
+                assert!(
+                    !props.contains_key(forbidden),
+                    "{name} schema must never expose '{forbidden}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lens_args_support_aliases_and_reject_forbidden_fields() {
+        let tl: LensTimelineArgs = serde_json::from_value(json!({
+            "vm": "win-11",
+            "run_id": "run-1",
+            "source": "host",
+            "kind": "gpu.vram",
+            "pid": 1234,
+            "proc": "game.exe",
+            "gpu_context": 2,
+            "since_ns": 10,
+            "until_ns": 20,
+            "around": "h4101-1",
+            "window": "5s",
+            "limit": 50,
+            "offset": 5
+        }))
+        .unwrap();
+        assert_eq!(tl.target_id, "win-11");
+        assert_eq!(tl.source, Some(LensEventSource::Host));
+        assert_eq!(tl.limit, Some(50));
+
+        let rep: LensReportArgs = serde_json::from_value(json!({
+            "vm": "win-11",
+            "id": "h5201-2",
+            "run_id": "run-1",
+            "window": "500ms",
+            "context_limit": 8
+        }))
+        .unwrap();
+        assert_eq!(rep.target_id, "win-11");
+        assert_eq!(rep.event_id, "h5201-2");
+        assert_eq!(rep.context_limit, Some(8));
+
+        for forbidden_key in [
+            "events",
+            "store",
+            "artifacts_dir",
+            "pdb_path",
+            "command",
+            "lenient",
+            "host_path",
+        ] {
+            let mut tl_obj = json!({"target_id": "win-11"});
+            tl_obj[forbidden_key] = json!("/tmp/evil");
+            assert!(
+                serde_json::from_value::<LensTimelineArgs>(tl_obj).is_err(),
+                "lens_timeline must reject unknown field '{forbidden_key}'"
+            );
+
+            let mut rep_obj = json!({"target_id": "win-11", "event_id": "h5201-2"});
+            rep_obj[forbidden_key] = json!("/tmp/evil");
+            assert!(
+                serde_json::from_value::<LensReportArgs>(rep_obj).is_err(),
+                "lens_report must reject unknown field '{forbidden_key}'"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_lens_error_and_parse_lens_args_scrub_host_paths_and_secrets() {
+        let err = BackendError::Provider(
+            "failed reading /srv/vm/secret/events.jsonl and ~/priv/key with sk-ant-secret123456"
+                .into(),
+        );
+        let msg = sanitize_lens_error(&err);
+        assert!(msg.starts_with("provider error: "), "{msg}");
+        assert!(!msg.contains("/srv/vm"), "{msg}");
+        assert!(!msg.contains("~/priv"), "{msg}");
+        assert!(!msg.contains("sk-ant-secret"), "{msg}");
+
+        let bad = parse_lens_args::<LensTimelineArgs>(json!({
+            "target_id": "vm-1",
+            "source": "/srv/vm/secret/events.jsonl"
+        }))
+        .unwrap_err();
+        let text = bad.content[0]["text"].as_str().unwrap();
+        assert!(bad.is_error);
+        assert!(!text.contains("/srv/vm"), "{text}");
     }
 }
