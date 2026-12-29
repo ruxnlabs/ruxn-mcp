@@ -1,24 +1,26 @@
-//! Validation, host-path/secret scrubbing, and `next`-step rewriting for local Lens outputs.
+//! Validation, host-path/secret scrubbing, and `next`-step rewriting for local and HTTP Lens outputs.
 
 use std::collections::BTreeMap;
 
 use ruxn_api::{
-    DEFAULT_LENS_TIMELINE_LIMIT, LENS_SCHEMA_VERSION, LensArtifactRef, LensEvent, LensEventSource,
-    LensNextStep, LensReportContext, LensReportResponse, LensReportTiming, LensTimelineRequest,
-    LensTimelineResponse, LensTimelineSummary, MAX_LENS_ARTIFACTS, MAX_LENS_CONTEXT_LIMIT,
-    MAX_LENS_FRAMES, MAX_LENS_NEXT_STEPS, MAX_LENS_OFFSET, MAX_LENS_TIMELINE_LIMIT,
-    MAX_LENS_WARNINGS, REDACTED, sanitize_diagnostic_text, sanitize_event_text,
-    sanitize_text_strict, validate_lens_duration, validate_lens_event_id, validate_lens_kind,
-    validate_lens_proc, validate_lens_timeline_request,
+    DEFAULT_LENS_CONTEXT_LIMIT, DEFAULT_LENS_TIMELINE_LIMIT, LENS_SCHEMA_VERSION, LensArtifactRef,
+    LensEvent, LensEventSource, LensNextStep, LensReportContext, LensReportRequest,
+    LensReportResponse, LensReportTiming, LensTimelineRequest, LensTimelineResponse,
+    LensTimelineSummary, MAX_LENS_ARTIFACTS, MAX_LENS_CONTEXT_LIMIT, MAX_LENS_FRAMES,
+    MAX_LENS_NEXT_STEPS, MAX_LENS_OFFSET, MAX_LENS_TIMELINE_LIMIT, MAX_LENS_WARNINGS, REDACTED,
+    sanitize_diagnostic_text, sanitize_event_text, sanitize_text_strict, validate_identifier,
+    validate_lens_duration, validate_lens_event_id, validate_lens_kind, validate_lens_proc,
+    validate_lens_report_request, validate_lens_run_id, validate_lens_timeline_request,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{BackendError, BackendResult};
 
 use super::pagination::{
-    enforce_report_byte_cap, enforce_timeline_byte_cap, extract_cli_timeline_scope,
-    resolve_effective_timeline_offset,
+    derive_fleet_timeline_scope, enforce_report_byte_cap, enforce_timeline_byte_cap,
+    extract_cli_timeline_scope, resolve_effective_timeline_offset,
 };
+use super::store::is_safe_path_segment;
 use super::{ResolvedRun, ResolvedVmStore};
 
 const SENSITIVE_KEY_PARTS: &[&str] = &["KEY", "SECRET", "TOKEN", "PASSWORD", "AUTH", "CREDENTIAL"];
@@ -310,6 +312,333 @@ pub(super) fn parse_and_sanitize_report(
     };
     enforce_report_byte_cap(&mut resp)?;
     Ok(resp)
+}
+
+/// Validates and sanitizes a `LensTimelineResponse` received from a remote HTTP fleet server,
+/// enforcing target/run/VM ownership, V1 event constraints, redaction, safe `next` steps, and
+/// the pretty-printed MCP response size cap.
+pub(crate) fn sanitize_and_validate_http_timeline(
+    mut resp: LensTimelineResponse,
+    asked_target_id: &str,
+    req: &LensTimelineRequest,
+) -> BackendResult<LensTimelineResponse> {
+    if resp.schema_version != LENS_SCHEMA_VERSION {
+        return Err(BackendError::Provider(format!(
+            "unsupported Lens timeline schema_version {}",
+            resp.schema_version
+        )));
+    }
+    validate_remote_target_and_run(
+        &resp.target_id,
+        &resp.vm,
+        &resp.run_id,
+        asked_target_id,
+        req.run_id.as_deref(),
+    )?;
+
+    let effective_limit = req
+        .limit
+        .unwrap_or(DEFAULT_LENS_TIMELINE_LIMIT)
+        .min(MAX_LENS_TIMELINE_LIMIT) as usize;
+
+    let mut redactions = 0usize;
+    let mut truncated = resp.truncated || resp.summary.truncated;
+    let mut events_dropped_by_limit = false;
+    let raw_event_count = resp.events.len();
+    let fleet_scope = derive_fleet_timeline_scope(&resp, req, effective_limit);
+    let mut clean_events = Vec::with_capacity(resp.events.len().min(effective_limit));
+    for ev in resp.events {
+        let verified = verify_and_scrub_event_struct(ev, &resp.vm, &[], &mut redactions)?;
+        if clean_events.len() < effective_limit {
+            clean_events.push(verified);
+        } else {
+            truncated = true;
+            events_dropped_by_limit = true;
+        }
+    }
+    resp.events = clean_events;
+
+    resp.summary.counts_by_kind =
+        sanitize_usize_map(resp.summary.counts_by_kind, &[], &mut redactions);
+    resp.summary.counts_by_source =
+        sanitize_usize_map(resp.summary.counts_by_source, &[], &mut redactions);
+    resp.warnings = sanitize_warning_vec(resp.warnings, &[], &mut redactions, &mut truncated);
+    resp.next = sanitize_http_next_steps(
+        resp.next,
+        &resp.target_id,
+        &resp.run_id,
+        &mut redactions,
+        &mut truncated,
+    );
+
+    resp.truncated = truncated;
+    resp.summary.truncated = truncated;
+    resp.summary.returned_events = resp.events.len();
+    resp.summary.redactions_applied = resp.summary.redactions_applied.saturating_add(redactions);
+    let effective_offset = resolve_effective_timeline_offset(
+        req,
+        Some(&fleet_scope),
+        &resp.next,
+        raw_event_count,
+        effective_limit,
+        resp.summary.matched_events,
+    );
+    enforce_timeline_byte_cap(
+        &mut resp,
+        req,
+        Some(&fleet_scope),
+        effective_offset,
+        events_dropped_by_limit,
+    )?;
+    Ok(resp)
+}
+
+/// Validates and sanitizes a `LensReportResponse` received from a remote HTTP fleet server,
+/// enforcing target/run/VM/event ownership, V1 event constraints, redaction, safe `next` steps,
+/// and the pretty-printed MCP response size cap.
+pub(crate) fn sanitize_and_validate_http_report(
+    mut resp: LensReportResponse,
+    asked_target_id: &str,
+    req: &LensReportRequest,
+) -> BackendResult<LensReportResponse> {
+    if resp.schema_version != LENS_SCHEMA_VERSION {
+        return Err(BackendError::Provider(format!(
+            "unsupported Lens report schema_version {}",
+            resp.schema_version
+        )));
+    }
+    validate_remote_target_and_run(
+        &resp.target_id,
+        &resp.vm,
+        &resp.run_id,
+        asked_target_id,
+        req.run_id.as_deref(),
+    )?;
+
+    let mut redactions = 0usize;
+    let mut truncated = resp.truncated;
+
+    resp.event = verify_and_scrub_event_struct(resp.event, &resp.vm, &[], &mut redactions)?;
+    if resp.event.id != req.event_id {
+        return Err(BackendError::Provider(
+            "lens report returned a different event_id than requested".into(),
+        ));
+    }
+
+    let effective_ctx = req
+        .context_limit
+        .unwrap_or(DEFAULT_LENS_CONTEXT_LIMIT)
+        .min(MAX_LENS_CONTEXT_LIMIT) as usize;
+    let mut clean_before = Vec::with_capacity(resp.context.before.len());
+    for ev in resp.context.before {
+        clean_before.push(verify_and_scrub_event_struct(
+            ev,
+            &resp.vm,
+            &[],
+            &mut redactions,
+        )?);
+    }
+    if clean_before.len() > effective_ctx {
+        let drop_n = clean_before.len() - effective_ctx;
+        clean_before = clean_before.into_iter().skip(drop_n).collect();
+        resp.context.truncated_before = true;
+    }
+    let mut clean_after = Vec::with_capacity(resp.context.after.len().min(effective_ctx));
+    for ev in resp.context.after {
+        let verified = verify_and_scrub_event_struct(ev, &resp.vm, &[], &mut redactions)?;
+        if clean_after.len() < effective_ctx {
+            clean_after.push(verified);
+        } else {
+            resp.context.truncated_after = true;
+        }
+    }
+    resp.context.before = clean_before;
+    resp.context.after = clean_after;
+    if resp.context.truncated_before || resp.context.truncated_after {
+        truncated = true;
+    }
+
+    resp.facts = resp
+        .facts
+        .map(|v| sanitize_metadata_value(&v, &[], &mut redactions, &mut truncated));
+    resp.symbols = resp
+        .symbols
+        .map(|v| sanitize_metadata_value(&v, &[], &mut redactions, &mut truncated));
+    resp.frame_diagnostics = resp
+        .frame_diagnostics
+        .map(|v| sanitize_metadata_value(&v, &[], &mut redactions, &mut truncated));
+
+    if resp.artifacts.len() > MAX_LENS_ARTIFACTS {
+        truncated = true;
+    }
+    resp.artifacts = resp
+        .artifacts
+        .into_iter()
+        .take(MAX_LENS_ARTIFACTS)
+        .map(|a| {
+            let reference = if is_safe_opaque_artifact_ref(a.reference.trim()) {
+                sanitize_text_strict(a.reference.trim(), &[], &mut redactions)
+            } else {
+                format!("host-artifact:{}", resp.event.id)
+            };
+            let kind = a
+                .kind
+                .map(|k| sanitize_text_strict(&k, &[], &mut redactions));
+            let policy = match a.policy.trim() {
+                "local_only" => "local_only".to_owned(),
+                "host_only" => "host_only".to_owned(),
+                _ => "local_only".to_owned(),
+            };
+            LensArtifactRef {
+                reference,
+                kind,
+                exists: a.exists,
+                size_bytes: a.size_bytes,
+                policy,
+            }
+        })
+        .collect();
+
+    resp.warnings = sanitize_warning_vec(resp.warnings, &[], &mut redactions, &mut truncated);
+    resp.next = sanitize_http_next_steps(
+        resp.next,
+        &resp.target_id,
+        &resp.run_id,
+        &mut redactions,
+        &mut truncated,
+    );
+    resp.redactions_applied = resp.redactions_applied.saturating_add(redactions);
+    resp.truncated = truncated;
+    enforce_report_byte_cap(&mut resp)?;
+    Ok(resp)
+}
+
+/// Sanitizes any error returned from remote HTTP Lens endpoints so server messages or decode
+/// errors never leak secrets, host paths, or raw response fragments.
+pub(crate) fn sanitize_lens_http_error(err: BackendError, secrets: &[&str]) -> BackendError {
+    let clean = |msg: String| sanitize_diagnostic_text(&msg, &[], secrets);
+    match err {
+        BackendError::NotSupported(m) => BackendError::NotSupported(clean(m)),
+        BackendError::NotFound(m) => BackendError::NotFound(clean(m)),
+        BackendError::Forbidden(m) => BackendError::Forbidden(clean(m)),
+        BackendError::InvalidInput(m) => BackendError::InvalidInput(clean(m)),
+        BackendError::Conflict(m) => BackendError::Conflict(clean(m)),
+        BackendError::Timeout(m) => BackendError::Timeout(clean(m)),
+        BackendError::Transport(m) => BackendError::Transport(clean(m)),
+        BackendError::Provider(m) => {
+            if m.starts_with("decode json response:") {
+                BackendError::Provider("invalid JSON response from remote Lens endpoint".into())
+            } else {
+                BackendError::Provider(clean(m))
+            }
+        }
+    }
+}
+
+fn validate_remote_target_and_run(
+    resp_target_id: &str,
+    resp_vm: &str,
+    resp_run_id: &str,
+    expected_target_id: &str,
+    requested_run_id: Option<&str>,
+) -> BackendResult<()> {
+    validate_identifier("target", resp_target_id)
+        .map_err(|_| BackendError::Provider("remote Lens response has invalid target_id".into()))?;
+    if !is_safe_path_segment(resp_vm) || !is_clean_filter_token(resp_vm) {
+        return Err(BackendError::Provider(
+            "remote Lens response has invalid vm name".into(),
+        ));
+    }
+    validate_lens_run_id(resp_run_id)
+        .map_err(|_| BackendError::Provider("remote Lens response has invalid run_id".into()))?;
+    if resp_target_id != expected_target_id {
+        return Err(BackendError::Forbidden(
+            "remote Lens response belongs to a different target".into(),
+        ));
+    }
+    if let Some(expected_run) = requested_run_id
+        && resp_run_id != expected_run
+    {
+        return Err(BackendError::Forbidden(
+            "remote Lens response returned a different run_id than requested".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_http_next_steps(
+    steps: Vec<LensNextStep>,
+    expected_target_id: &str,
+    expected_run_id: &str,
+    redactions: &mut usize,
+    truncated: &mut bool,
+) -> Vec<LensNextStep> {
+    let mut out = Vec::new();
+    for step in steps {
+        let Some(obj) = step.arguments.as_object() else {
+            continue;
+        };
+        let target_ok = obj
+            .get("target_id")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == expected_target_id);
+        if !target_ok {
+            continue;
+        }
+        let run_ok = obj
+            .get("run_id")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == expected_run_id);
+        if !run_ok {
+            continue;
+        }
+        let mut req_obj = obj.clone();
+        req_obj.remove("target_id");
+        let valid_args = match step.tool.as_str() {
+            "lens_timeline" => {
+                serde_json::from_value::<LensTimelineRequest>(Value::Object(req_obj))
+                    .ok()
+                    .filter(|r| validate_lens_timeline_request(r).is_ok())
+                    .filter(|r| {
+                        r.proc.as_deref().is_none_or(is_clean_filter_token)
+                            && r.kind.as_deref().is_none_or(is_clean_filter_token)
+                    })
+                    .and_then(|r| {
+                        let mut v = serde_json::to_value(r).ok()?;
+                        v.as_object_mut()?
+                            .insert("target_id".into(), json!(expected_target_id));
+                        Some(v)
+                    })
+            }
+            "lens_report" => serde_json::from_value::<LensReportRequest>(Value::Object(req_obj))
+                .ok()
+                .filter(|r| validate_lens_report_request(r).is_ok())
+                .and_then(|r| {
+                    let mut v = serde_json::to_value(r).ok()?;
+                    v.as_object_mut()?
+                        .insert("target_id".into(), json!(expected_target_id));
+                    Some(v)
+                }),
+            _ => None,
+        };
+        let Some(clean_args) = valid_args else {
+            continue;
+        };
+        let reason = sanitize_text_strict(&step.reason, &[], redactions);
+        let candidate = LensNextStep {
+            tool: step.tool,
+            arguments: clean_args,
+            reason,
+        };
+        if !out.contains(&candidate) {
+            if out.len() >= MAX_LENS_NEXT_STEPS {
+                *truncated = true;
+                break;
+            }
+            out.push(candidate);
+        }
+    }
+    out
 }
 
 fn check_schema_and_command(obj: &Map<String, Value>, expected_cmd: &str) -> BackendResult<()> {
@@ -736,6 +1065,19 @@ fn parse_usize_map(
             let clean_key = sanitize_text_strict(k, sensitive_paths, redactions);
             *out.entry(clean_key).or_insert(0) += n as usize;
         }
+    }
+    out
+}
+
+fn sanitize_usize_map(
+    map: BTreeMap<String, usize>,
+    sensitive_paths: &[String],
+    redactions: &mut usize,
+) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let clean_key = sanitize_text_strict(&k, sensitive_paths, redactions);
+        *out.entry(clean_key).or_insert(0) += v;
     }
     out
 }

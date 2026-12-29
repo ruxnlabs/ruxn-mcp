@@ -26,8 +26,11 @@ pub(super) struct TimelineCliScope {
     since_ns: Option<u64>,
     until_ns: Option<u64>,
     window_ns: Option<u64>,
+    /// Inclusive `[min_since, max_since]` bounds for a CLI-resolved `--last` `since_ns` when exact
+    /// CLI `filters` metadata is unavailable (e.g. fleet HTTP responses).
+    last_since_bounds: Option<(u64, u64)>,
     /// Observed `[first_ts, last_ts]` range for validating narrowed `--around` time bounds when
-    /// the anchor event itself is not present in a response page.
+    /// the anchor event itself is not present in a fleet response page.
     observed_time_range: Option<(u64, u64)>,
     /// Index of the requested `--around` anchor event in the raw (pre-trim) page, if present.
     anchor_index: Option<usize>,
@@ -145,11 +148,72 @@ pub(super) fn extract_cli_timeline_scope(
         since_ns: filters.get("since_ns").and_then(Value::as_u64),
         until_ns: filters.get("until_ns").and_then(Value::as_u64),
         window_ns: filters.get("window_ns").and_then(Value::as_u64),
+        last_since_bounds: None,
         observed_time_range: summary_time_range.map(|[a, b]| (a, b)),
         anchor_index,
         raw_reaches_start,
         raw_reaches_end,
     }
+}
+
+/// Derives effective time bounds and boundary evidence for a fleet HTTP timeline response before
+/// any event trimming. When `--around` is combined with explicit `since_ns`/`until_ns`, computes
+/// the exact anchor intersection if the anchor event is present in the raw page; when `--last` is
+/// used, derives valid `[last_ts - last_ns, first_ts]` bounds from the matched time range.
+pub(super) fn derive_fleet_timeline_scope(
+    resp: &LensTimelineResponse,
+    req: &LensTimelineRequest,
+    effective_limit: usize,
+) -> TimelineCliScope {
+    let mut scope = TimelineCliScope::default();
+    let observed = resp.summary.time_range_ns.map(|[a, b]| (a, b)).or_else(|| {
+        let mut iter = resp.events.iter().map(|e| e.ts_ns);
+        let first = iter.next()?;
+        let (min_ts, max_ts) = iter.fold((first, first), |(lo, hi), ts| (lo.min(ts), hi.max(ts)));
+        Some((min_ts, max_ts))
+    });
+    scope.observed_time_range = observed;
+
+    if let Some(anchor_id) = req.around.as_deref() {
+        let window_ns = req
+            .window
+            .as_deref()
+            .and_then(parse_lens_duration_ns)
+            .unwrap_or(DEFAULT_AROUND_WINDOW_NS);
+        scope.window_ns = Some(window_ns);
+        if let Some((idx, anchor)) = resp
+            .events
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.id == anchor_id)
+        {
+            scope.anchor_index = Some(idx);
+            let around_start = anchor.ts_ns.saturating_sub(window_ns);
+            let around_end = anchor.ts_ns.saturating_add(window_ns);
+            scope.since_ns = req.since_ns.map(|s| s.max(around_start));
+            scope.until_ns = req.until_ns.map(|u| u.min(around_end));
+        }
+    } else if let Some(req_last) = req.last.as_deref()
+        && let Some(last_ns) = parse_lens_duration_ns(req_last)
+        && let Some((first_ts, last_ts)) = observed
+    {
+        let min_since = last_ts.saturating_sub(last_ns);
+        if min_since <= first_ts {
+            scope.last_since_bounds = Some((min_since, first_ts));
+        }
+    }
+
+    let (raw_reaches_start, raw_reaches_end) = compute_page_boundary_evidence(
+        resp.events.first().map(|e| e.ts_ns),
+        resp.events.last().map(|e| e.ts_ns),
+        resp.summary.time_range_ns,
+        scope.anchor_index,
+        effective_limit,
+    );
+    scope.raw_reaches_start = raw_reaches_start;
+    scope.raw_reaches_end = raw_reaches_end;
+
+    scope
 }
 
 fn is_earlier_page_reason(reason: &str) -> bool {
@@ -215,9 +279,16 @@ fn step_matches_timeline_scope(
             && step_until == req.until_ns;
         let matches_resolved_last = step_last.is_none()
             && step_until == cli_scope.and_then(|s| s.until_ns).or(req.until_ns)
-            && cli_scope
-                .and_then(|s| s.since_ns)
-                .is_some_and(|expected| step_since == Some(expected));
+            && match (
+                cli_scope.and_then(|s| s.since_ns),
+                cli_scope.and_then(|s| s.last_since_bounds),
+            ) {
+                (Some(expected), _) => step_since == Some(expected),
+                (None, Some((min_since, max_since))) => {
+                    step_since.is_some_and(|s| (min_since..=max_since).contains(&s))
+                }
+                (None, None) => false,
+            };
         if !matches_raw_last && !matches_resolved_last {
             return false;
         }
