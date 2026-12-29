@@ -1,29 +1,52 @@
 //! `HttpFleetBackend`: maps every `Backend` operation 1:1 to `/v1/...` HTTP endpoints.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, Method, Response, StatusCode};
 use ruxn_api::{
-    ApiErrorBody, CapabilitiesResponse, ClipboardRequest, CreateSnapshotRequest,
-    CreateTargetRequest, GpuShareResponse, HEADER_CAPTURE_US, HEADER_DISPLAY_HEIGHT,
-    HEADER_DISPLAY_WIDTH, HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY, ImageFormat, InputRequest,
-    InputResponse, MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse, ResizeRequest, ResizeResponse,
-    ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest,
-    StreamTokenResponse, Target, validate_clipboard_request, validate_identifier,
+    ApiErrorBody, CapabilitiesResponse, ClipboardRequest, CpRequest, CpResponse,
+    CreateSnapshotRequest, CreateTargetRequest, DEFAULT_CP_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
+    ExecRedactor, ExecRequest, ExecResponse, GpuShareResponse, HEADER_CAPTURE_US,
+    HEADER_DISPLAY_HEIGHT, HEADER_DISPLAY_WIDTH, HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY,
+    ImageFormat, InputRequest, InputResponse, MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse,
+    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
+    StreamTokenRequest, StreamTokenResponse, Target, sanitize_cp_response, scrub_explicit_secrets,
+    validate_clipboard_request, validate_cp_request, validate_exec_request, validate_identifier,
     validate_input_request, validate_resize_request, validate_screenshot_params,
     validate_snapshot_request, validate_step_request,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::providers::guesthouse_agent::normalize_exec_response_for;
 use crate::{Backend, BackendError, BackendResult, ProviderStatus};
+
+const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
+const EXEC_CP_MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_FLEET_JSON_RESPONSE_BYTES: usize = MAX_SCREENSHOT_BYTES;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const AGENT_HTTP_TIMEOUT_GRACE: Duration = Duration::from_secs(30);
+
+fn agent_http_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms).saturating_add(AGENT_HTTP_TIMEOUT_GRACE)
+}
 
 pub struct HttpFleetBackend {
     base_url: String,
     api_key: Option<String>,
     client: Client,
+    no_redirect_client: Client,
+}
+
+struct JsonCallOptions<'a> {
+    idempotent: bool,
+    allow_redirects: bool,
+    timeout: Option<Duration>,
+    max_body_bytes: usize,
+    redactor: &'a ExecRedactor,
 }
 
 impl fmt::Debug for HttpFleetBackend {
@@ -49,10 +72,16 @@ impl HttpFleetBackend {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| BackendError::Transport(format!("http client init: {e}")))?;
+        let no_redirect_client = Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| BackendError::Transport(format!("http client init: {e}")))?;
         Ok(Self {
             base_url: trimmed,
             api_key,
             client,
+            no_redirect_client,
         })
     }
 
@@ -60,8 +89,14 @@ impl HttpFleetBackend {
         format!("{}{}", self.base_url, path)
     }
 
-    fn build_req(&self, method: Method, path: &str, idempotent: bool) -> reqwest::RequestBuilder {
-        let mut req = self.client.request(method, self.url(path));
+    fn build_req_with_client(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        idempotent: bool,
+    ) -> reqwest::RequestBuilder {
+        let mut req = client.request(method, self.url(path));
         if let Some(key) = &self.api_key {
             req = req.header(AUTHORIZATION, format!("Bearer {key}"));
         }
@@ -71,6 +106,77 @@ impl HttpFleetBackend {
         req
     }
 
+    fn build_req(&self, method: Method, path: &str, idempotent: bool) -> reqwest::RequestBuilder {
+        self.build_req_with_client(&self.client, method, path, idempotent)
+    }
+
+    fn api_key_secrets(&self) -> Vec<&str> {
+        self.api_key.as_deref().into_iter().collect()
+    }
+
+    async fn json_call_with_options<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        opts: JsonCallOptions<'_>,
+    ) -> BackendResult<R> {
+        let client = if opts.allow_redirects {
+            &self.client
+        } else {
+            &self.no_redirect_client
+        };
+        let api_secrets = self.api_key_secrets();
+        let mut req = self.build_req_with_client(client, method, path, opts.idempotent);
+        if let Some(t) = opts.timeout {
+            req = req.timeout(t);
+        }
+        if let Some(b) = body {
+            let encoded = serde_json::to_vec(b).map_err(|e| {
+                let fallback = if opts.redactor.is_path_redacted() {
+                    "failed to serialize json request during copy (<redacted>)"
+                } else {
+                    "failed to serialize json request during exec (<redacted>)"
+                };
+                BackendError::InvalidInput(opts.redactor.sanitize_decode_error(
+                    &scrub_explicit_secrets(&format!("serialize json request: {e}"), &api_secrets),
+                    fallback,
+                ))
+            })?;
+            req = req.header(CONTENT_TYPE, "application/json").body(encoded);
+        }
+        let resp = req.send().await.map_err(|e| {
+            let fallback = match (opts.redactor.is_path_redacted(), e.is_timeout()) {
+                (true, true) => "http request timed out during copy (<redacted>)",
+                (true, false) => "http request failed during copy (<redacted>)",
+                (false, true) => "http request timed out during exec (<redacted>)",
+                (false, false) => "http request failed during exec (<redacted>)",
+            };
+            let raw = scrub_explicit_secrets(&format!("http request failed: {e}"), &api_secrets);
+            let msg = opts.redactor.sanitize_peer_error(&raw, fallback);
+            if e.is_timeout() {
+                BackendError::Timeout(msg)
+            } else {
+                BackendError::Transport(msg)
+            }
+        })?;
+        let resp = map_error_status_redacted(resp, opts.redactor, &api_secrets).await?;
+        let bytes =
+            read_bounded_body_redacted(resp, opts.max_body_bytes, opts.redactor, &api_secrets)
+                .await?;
+        serde_json::from_slice::<R>(&bytes).map_err(|e| {
+            let fallback = if opts.redactor.is_path_redacted() {
+                "failed to decode json response during copy (<redacted>)"
+            } else {
+                "failed to decode json response during exec (<redacted>)"
+            };
+            BackendError::Provider(opts.redactor.sanitize_decode_error(
+                &scrub_explicit_secrets(&format!("decode json response: {e}"), &api_secrets),
+                fallback,
+            ))
+        })
+    }
+
     async fn json_call<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -78,18 +184,43 @@ impl HttpFleetBackend {
         body: Option<&B>,
         idempotent: bool,
     ) -> BackendResult<R> {
-        let mut req = self.build_req(method, path, idempotent);
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Transport(format!("http request failed: {e}")))?;
-        let resp = map_error_status(resp).await?;
-        resp.json::<R>()
-            .await
-            .map_err(|e| BackendError::Provider(format!("decode json response: {e}")))
+        let empty = ExecRedactor::empty();
+        self.json_call_with_options(
+            method,
+            path,
+            body,
+            JsonCallOptions {
+                idempotent,
+                allow_redirects: true,
+                timeout: None,
+                max_body_bytes: MAX_JSON_RESPONSE_BYTES,
+                redactor: &empty,
+            },
+        )
+        .await
+    }
+
+    async fn fleet_json_call<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        idempotent: bool,
+    ) -> BackendResult<R> {
+        let empty = ExecRedactor::empty();
+        self.json_call_with_options(
+            method,
+            path,
+            body,
+            JsonCallOptions {
+                idempotent,
+                allow_redirects: true,
+                timeout: None,
+                max_body_bytes: MAX_FLEET_JSON_RESPONSE_BYTES,
+                redactor: &empty,
+            },
+        )
+        .await
     }
 
     async fn empty_call<B: Serialize>(
@@ -99,36 +230,211 @@ impl HttpFleetBackend {
         body: Option<&B>,
         idempotent: bool,
     ) -> BackendResult<()> {
+        let api_secrets = self.api_key_secrets();
         let mut req = self.build_req(method, path, idempotent);
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Transport(format!("http request failed: {e}")))?;
-        let _ = map_error_status(resp).await?;
+        let resp = req.send().await.map_err(|e| {
+            BackendError::Transport(scrub_explicit_secrets(
+                &format!("http request failed: {e}"),
+                &api_secrets,
+            ))
+        })?;
+        let _ = map_error_status_redacted(resp, &ExecRedactor::empty(), &api_secrets).await?;
         Ok(())
     }
 }
 
-async fn map_error_status(resp: Response) -> BackendResult<Response> {
+async fn read_bounded_body(
+    resp: Response,
+    limit: usize,
+    api_secrets: &[&str],
+) -> BackendResult<Vec<u8>> {
+    read_bounded_body_redacted(resp, limit, &ExecRedactor::empty(), api_secrets).await
+}
+
+async fn read_bounded_body_redacted(
+    mut resp: Response,
+    limit: usize,
+    redactor: &ExecRedactor,
+    api_secrets: &[&str],
+) -> BackendResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(BackendError::Transport(format!(
+            "http response {len} bytes exceeds {limit} byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            let msg = if redactor.is_path_redacted() {
+                "http request timed out during copy (<redacted>)"
+            } else if redactor.has_secrets() {
+                "http request timed out during exec (<redacted>)"
+            } else {
+                "read http response timed out"
+            };
+            BackendError::Timeout(msg.into())
+        } else {
+            let fallback = if redactor.is_path_redacted() {
+                "http request failed during copy (<redacted>)"
+            } else {
+                "http request failed during exec (<redacted>)"
+            };
+            let raw = scrub_explicit_secrets(&format!("read http response: {e}"), api_secrets);
+            BackendError::Transport(redactor.sanitize_peer_error(&raw, fallback))
+        }
+    })? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(BackendError::Transport(format!(
+                "http response exceeded {limit} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_error_text(mut resp: Response, limit: usize) -> (String, bool, bool) {
+    let expected_len = resp.content_length();
+    let mut truncated = expected_len.is_some_and(|len| len > limit as u64);
+    let mut timed_out = false;
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit.saturating_sub(buf.len());
+                if remaining == 0 {
+                    if !chunk.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    continue;
+                }
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if e.is_timeout() {
+                    timed_out = true;
+                }
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if let Some(expected) = expected_len
+        && (buf.len() as u64) < expected
+    {
+        truncated = true;
+    }
+    (
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+        timed_out,
+    )
+}
+
+/// Parses `ApiErrorBody.message` only when the response body is a JSON object (rejecting JSON
+/// arrays or arbitrary text that serde's tuple-like struct deserialization would otherwise accept).
+fn parse_api_error_message(body_text: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body_text)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .and_then(|v| serde_json::from_value::<ApiErrorBody>(v).ok())
+        .map(|b| b.message)
+}
+
+async fn map_error_status_redacted(
+    resp: Response,
+    redactor: &ExecRedactor,
+    api_secrets: &[&str],
+) -> BackendResult<Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
-    let body_text = resp.text().await.unwrap_or_default();
-    let msg = serde_json::from_str::<ApiErrorBody>(&body_text)
-        .map(|b| b.message)
-        .unwrap_or_else(|_| {
+    if status.is_redirection() {
+        return Err(BackendError::Transport(format!(
+            "unexpected HTTP redirect {status}; refusing to replay non-idempotent request"
+        )));
+    }
+    let (body_text, truncated, timed_out) =
+        read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
+    if timed_out {
+        let timeout_msg = if redactor.is_path_redacted() {
+            "remote copy timed out (<redacted>)"
+        } else if redactor.has_secrets() {
+            "remote exec timed out (<redacted>)"
+        } else {
+            "read http error response timed out"
+        };
+        return Err(BackendError::Timeout(timeout_msg.into()));
+    }
+    let msg = if redactor.is_restricted() {
+        // Never echo arbitrary HTTP error body bytes when env is present, or path-like
+        // peer diagnostics on cp; truncated/incomplete bodies always use static fallbacks.
+        let fallback = if redactor.is_path_redacted() {
+            match status {
+                StatusCode::NOT_IMPLEMENTED => "remote backend does not support copy (<redacted>)",
+                StatusCode::FORBIDDEN => "remote backend denied copy (<redacted>)",
+                StatusCode::NOT_FOUND => "remote target not found (<redacted>)",
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                    "remote backend rejected copy (<redacted>)"
+                }
+                StatusCode::CONFLICT => "remote backend reported conflict for copy (<redacted>)",
+                StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
+                    "remote copy timed out (<redacted>)"
+                }
+                _ => "remote copy failed (<redacted>)",
+            }
+        } else {
+            match status {
+                StatusCode::NOT_IMPLEMENTED => "remote backend does not support exec (<redacted>)",
+                StatusCode::FORBIDDEN => "remote backend denied exec (<redacted>)",
+                StatusCode::NOT_FOUND => "remote target not found (<redacted>)",
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                    "remote backend rejected exec (<redacted>)"
+                }
+                StatusCode::CONFLICT => "remote backend reported conflict for exec (<redacted>)",
+                StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
+                    "remote exec timed out (<redacted>)"
+                }
+                _ => "remote exec failed (<redacted>)",
+            }
+        };
+        if truncated {
+            fallback.to_owned()
+        } else {
+            let raw_msg = parse_api_error_message(&body_text).unwrap_or(body_text);
+            let no_keys = if redactor.has_secrets() {
+                raw_msg
+            } else {
+                scrub_explicit_secrets(&raw_msg, api_secrets)
+            };
+            redactor.sanitize_peer_error(&no_keys, fallback)
+        }
+    } else {
+        let raw_msg = parse_api_error_message(&body_text).unwrap_or_else(|| {
             if body_text.trim().is_empty() {
                 status.to_string()
             } else {
                 body_text
             }
         });
+        scrub_explicit_secrets(&raw_msg, api_secrets)
+    };
     Err(match status {
         StatusCode::NOT_IMPLEMENTED => BackendError::NotSupported(msg),
+        StatusCode::FORBIDDEN => BackendError::Forbidden(msg),
         StatusCode::NOT_FOUND => BackendError::NotFound(msg),
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
             BackendError::InvalidInput(msg)
@@ -192,7 +498,7 @@ impl Backend for HttpFleetBackend {
     }
 
     async fn list_targets(&self) -> BackendResult<Vec<Target>> {
-        self.json_call::<(), _>(Method::GET, "/v1/targets", None, false)
+        self.fleet_json_call::<(), _>(Method::GET, "/v1/targets", None, false)
             .await
     }
 
@@ -216,7 +522,7 @@ impl Backend for HttpFleetBackend {
 
     async fn list_snapshots(&self, id: &str) -> BackendResult<Vec<SnapshotInfo>> {
         validate_identifier("target", id)?;
-        self.json_call::<(), _>(
+        self.fleet_json_call::<(), _>(
             Method::GET,
             &format!("/v1/targets/{id}/snapshots"),
             None,
@@ -273,19 +579,21 @@ impl Backend for HttpFleetBackend {
         if let Some(w) = params.max_width {
             query.push(("max_width", w.to_string()));
         }
+        let api_secrets = self.api_key_secrets();
         let resp = self
             .build_req(Method::GET, &format!("/v1/targets/{id}/screenshot"), false)
             .query(&query)
             .send()
             .await
-            .map_err(|e| BackendError::Transport(format!("screenshot http failed: {e}")))?;
-        let resp = map_error_status(resp).await?;
+            .map_err(|e| {
+                BackendError::Transport(scrub_explicit_secrets(
+                    &format!("screenshot http failed: {e}"),
+                    &api_secrets,
+                ))
+            })?;
+        let resp = map_error_status_redacted(resp, &ExecRedactor::empty(), &api_secrets).await?;
         let headers = resp.headers().clone();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| BackendError::Transport(format!("read screenshot bytes: {e}")))?
-            .to_vec();
+        let bytes = read_bounded_body(resp, MAX_SCREENSHOT_BYTES, &api_secrets).await?;
         parse_binary_screenshot(&headers, bytes, params.format)
     }
 
@@ -305,19 +613,21 @@ impl Backend for HttpFleetBackend {
         validate_identifier("target", id)?;
         validate_step_request(&req)?;
         let fallback_fmt = req.screenshot.format;
+        let api_secrets = self.api_key_secrets();
         let resp = self
             .build_req(Method::POST, &format!("/v1/targets/{id}/step"), false)
             .json(&req)
             .send()
             .await
-            .map_err(|e| BackendError::Transport(format!("step http failed: {e}")))?;
-        let resp = map_error_status(resp).await?;
+            .map_err(|e| {
+                BackendError::Transport(scrub_explicit_secrets(
+                    &format!("step http failed: {e}"),
+                    &api_secrets,
+                ))
+            })?;
+        let resp = map_error_status_redacted(resp, &ExecRedactor::empty(), &api_secrets).await?;
         let headers = resp.headers().clone();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| BackendError::Transport(format!("read step screenshot bytes: {e}")))?
-            .to_vec();
+        let bytes = read_bounded_body(resp, MAX_SCREENSHOT_BYTES, &api_secrets).await?;
         parse_binary_screenshot(&headers, bytes, fallback_fmt)
     }
 
@@ -361,8 +671,61 @@ impl Backend for HttpFleetBackend {
     }
 
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse> {
-        self.json_call::<(), _>(Method::GET, "/v1/gpu-share", None, false)
+        self.fleet_json_call::<(), _>(Method::GET, "/v1/gpu-share", None, false)
             .await
+    }
+
+    async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+        validate_identifier("target", id)?;
+        validate_exec_request(&req)?;
+        let budget_ms = req
+            .timeout_ms
+            .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+            .saturating_add(req.wait_ms.unwrap_or(0));
+        let redactor = ExecRedactor::from_request(&req);
+        let timeout = agent_http_timeout(budget_ms);
+        let resp: ExecResponse = self
+            .json_call_with_options(
+                Method::POST,
+                &format!("/v1/targets/{id}/exec"),
+                Some(&req),
+                JsonCallOptions {
+                    idempotent: false,
+                    allow_redirects: false,
+                    timeout: Some(timeout),
+                    max_body_bytes: EXEC_CP_MAX_RESPONSE_BYTES,
+                    redactor: &redactor,
+                },
+            )
+            .await?;
+        Ok(normalize_exec_response_for(resp, &redactor))
+    }
+
+    async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+        validate_identifier("target", id)?;
+        validate_cp_request(&req)?;
+        let budget_ms = req
+            .timeout_ms
+            .unwrap_or(DEFAULT_CP_TIMEOUT_MS)
+            .saturating_add(req.wait_ms.unwrap_or(0));
+        let cp_redactor = ExecRedactor::for_cp();
+        let timeout = agent_http_timeout(budget_ms);
+        let mut resp: CpResponse = self
+            .json_call_with_options(
+                Method::POST,
+                &format!("/v1/targets/{id}/cp"),
+                Some(&req),
+                JsonCallOptions {
+                    idempotent: false,
+                    allow_redirects: false,
+                    timeout: Some(timeout),
+                    max_body_bytes: EXEC_CP_MAX_RESPONSE_BYTES,
+                    redactor: &cp_redactor,
+                },
+            )
+            .await?;
+        sanitize_cp_response(&mut resp);
+        Ok(resp)
     }
 
     async fn status_summary(&self) -> ProviderStatus {
@@ -374,5 +737,21 @@ impl Backend for HttpFleetBackend {
             guesthouse_machines: 0,
             endpoint: Some(self.base_url.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_http_timeouts_exceed_command_and_copy_defaults() {
+        let exec_timeout = agent_http_timeout(DEFAULT_EXEC_TIMEOUT_MS);
+        assert_eq!(exec_timeout, Duration::from_secs(630));
+        assert!(exec_timeout > Duration::from_millis(DEFAULT_EXEC_TIMEOUT_MS));
+
+        let cp_timeout = agent_http_timeout(DEFAULT_CP_TIMEOUT_MS);
+        assert_eq!(cp_timeout, Duration::from_secs(150));
+        assert!(cp_timeout > Duration::from_millis(DEFAULT_CP_TIMEOUT_MS));
     }
 }

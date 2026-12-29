@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ruxn_api::{
     CreateSnapshotRequest, CreateTargetRequest, GpuShareResponse, PowerAction, PowerResponse,
@@ -9,17 +10,29 @@ use ruxn_api::{
 };
 use tokio::process::Command;
 
+use crate::providers::guesthouse_agent::{
+    DEFAULT_CANCEL_GRACE, DEFAULT_OUTER_GRACE, DEFAULT_UPLOAD_CANCEL_GRACE,
+};
 use crate::providers::guesthouse_parse::{
     GuesthouseMachineMeta, GuesthouseTargetEntry, kind_os, parse_list_json_output,
     parse_list_output, parse_share_output, parse_snapshots_output, read_machine_meta,
 };
-use crate::transport::{DisplayEndpoint, discover_bundled_binary, which_in_path};
+use crate::transport::{
+    DisplayEndpoint, discover_bundled_binary, is_executable_file, which_in_path,
+};
 use crate::{BackendError, BackendResult};
+
+/// Where the model can send the person for the reason of a failure it isn't given itself.
+pub(crate) const IN_THE_LOG: &str =
+    "The reason is in ruxn-mcp's log on the computer Guesthouse runs on";
 
 #[derive(Debug, Clone)]
 pub struct GuesthouseProvider {
     pub vm_bin: Option<PathBuf>,
     pub machines_dir: Option<PathBuf>,
+    pub agent_outer_grace: Duration,
+    pub agent_cancel_grace: Duration,
+    pub agent_upload_cancel_grace: Duration,
 }
 
 impl GuesthouseProvider {
@@ -27,6 +40,9 @@ impl GuesthouseProvider {
         Self {
             vm_bin: discover_guesthouse_vm(),
             machines_dir: default_machines_dir(),
+            agent_outer_grace: DEFAULT_OUTER_GRACE,
+            agent_cancel_grace: DEFAULT_CANCEL_GRACE,
+            agent_upload_cancel_grace: DEFAULT_UPLOAD_CANCEL_GRACE,
         }
     }
 
@@ -34,7 +50,17 @@ impl GuesthouseProvider {
         Self {
             vm_bin,
             machines_dir,
+            agent_outer_grace: DEFAULT_OUTER_GRACE,
+            agent_cancel_grace: DEFAULT_CANCEL_GRACE,
+            agent_upload_cancel_grace: DEFAULT_UPLOAD_CANCEL_GRACE,
         }
+    }
+
+    pub fn with_agent_timeouts(mut self, outer_grace: Duration, cancel_grace: Duration) -> Self {
+        self.agent_outer_grace = outer_grace;
+        self.agent_cancel_grace = cancel_grace;
+        self.agent_upload_cancel_grace = cancel_grace;
+        self
     }
 
     pub fn has_lifecycle(&self) -> bool {
@@ -76,11 +102,18 @@ impl GuesthouseProvider {
             let entries = parse_list_output(&out, &meta_map)
                 .into_iter()
                 .map(|(target, endpoint)| {
-                    let allow_mcp = meta_map.get(&target.id).is_some_and(|m| m.allow_mcp);
+                    let meta = meta_map.get(&target.id);
+                    let allow_mcp = meta.is_some_and(|m| m.allow_mcp);
+                    let allow_mcp_exec = meta.is_some_and(|m| m.allow_mcp_exec);
+                    let allow_mcp_admin = meta.is_some_and(|m| m.allow_mcp_admin);
+                    let mcp_folders = meta.map(|m| m.mcp_folders.clone()).unwrap_or_default();
                     GuesthouseTargetEntry {
                         target,
                         endpoint,
                         allow_mcp,
+                        allow_mcp_exec,
+                        allow_mcp_admin,
+                        mcp_folders,
                         supports_local_screen: true,
                     }
                 })
@@ -122,10 +155,14 @@ impl GuesthouseProvider {
                         os: Some(kind_os(meta.kind).into()),
                         display: None,
                         capabilities: caps,
+                        mcp_folders: Vec::new(),
                         gpu_share: None,
                     },
                     endpoint,
                     allow_mcp: meta.allow_mcp,
+                    allow_mcp_exec: meta.allow_mcp_exec,
+                    allow_mcp_admin: meta.allow_mcp_admin,
+                    mcp_folders: meta.mcp_folders,
                     supports_local_screen: false,
                 });
             }
@@ -308,7 +345,7 @@ async fn run_cli(bin: &Path, args: &[&str]) -> BackendResult<String> {
 pub fn discover_guesthouse_vm() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("GUESTHOUSE_VM_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(p);
-        if path.is_file() {
+        if is_executable_file(&path) {
             return Some(path);
         }
     }
@@ -322,7 +359,7 @@ pub fn discover_guesthouse_vm() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
     let candidate = home.join(".local/lib/guesthouse/current/guesthouse-vm");
-    candidate.is_file().then_some(candidate)
+    is_executable_file(&candidate).then_some(candidate)
 }
 
 fn default_machines_dir() -> Option<PathBuf> {

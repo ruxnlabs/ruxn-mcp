@@ -48,17 +48,61 @@ pub trait DisplayTransport: Send + Sync {
     async fn close(&self);
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn remove(mut self) {
+        let _ = tokio::fs::remove_file(&self.path).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct ChildProcess {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: AtomicU64,
     last_used: Instant,
+    pending_cleanup: Option<PathBuf>,
 }
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let cleanup = self.pending_cleanup.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    if let Some(path) = cleanup {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                });
+            } else if let Some(path) = cleanup {
+                let _ = std::fs::remove_file(path);
+            }
+        } else if let Some(path) = cleanup {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -77,22 +121,34 @@ impl RemotemanCtlTransport {
         }
     }
 
-    async fn call(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
+    async fn call(&self, op: &str, payload: Value) -> BackendResult<Value> {
+        self.call_with_cleanup(op, payload, None).await
+    }
+
+    async fn call_with_cleanup(
+        &self,
+        op: &str,
+        mut payload: Value,
+        cleanup_on_abort: Option<PathBuf>,
+    ) -> BackendResult<Value> {
         let mut guard = self.proc.lock().await;
         if guard.is_none() {
             let spawned = spawn_and_connect(&self.ctl_bin, &self.endpoint).await?;
             *guard = Some(spawned);
         }
-        let child = guard.as_mut().unwrap();
-        let res = send_rpc(child, op, &mut payload).await;
-        match res {
+        let mut child = guard
+            .take()
+            .ok_or_else(|| BackendError::Transport("remoteman-ctl not connected".into()))?;
+        child.pending_cleanup = cleanup_on_abort;
+        match send_rpc(&mut child, op, &mut payload).await {
             Ok(v) => {
+                child.pending_cleanup = None;
                 child.last_used = Instant::now();
+                *guard = Some(child);
                 Ok(v)
             }
             Err(err) => {
-                // Drop broken child process so next request reconnects cleanly.
-                *guard = None;
+                // Broken child process is dropped here so next request reconnects cleanly.
                 Err(err)
             }
         }
@@ -126,11 +182,12 @@ async fn spawn_and_connect(ctl_bin: &Path, ep: &DisplayEndpoint) -> BackendResul
         .ok_or_else(|| BackendError::Transport("missing stdout pipe".into()))?;
 
     let mut proc = ChildProcess {
-        child,
+        child: Some(child),
         stdin,
         stdout: BufReader::new(stdout),
         next_id: AtomicU64::new(1),
         last_used: Instant::now(),
+        pending_cleanup: None,
     };
     let mut connect_payload = json!({
         "addr": ep.addr,
@@ -261,21 +318,22 @@ impl DisplayTransport for RemotemanCtlTransport {
             ImageFormat::Png => ImageFormat::Png,
             ImageFormat::Jpeg | ImageFormat::Webp => ImageFormat::Jpeg,
         };
-        let tmp_path = std::env::temp_dir().join(format!(
+        let tmp_guard = TempFileGuard::new(std::env::temp_dir().join(format!(
             "ruxn-mcp-shot-{}.{}",
             uuid::Uuid::new_v4(),
             ctl_fmt.as_str()
-        ));
+        )));
         let payload = json!({
             "format": ctl_fmt.as_str(),
             "quality": params.quality.unwrap_or(80),
             "max_width": params.max_width.unwrap_or(1280),
-            "out_path": tmp_path.to_string_lossy(),
+            "out_path": tmp_guard.path().to_string_lossy(),
         });
-        let res = self.call("screenshot", payload).await;
-        let bytes_res = tokio::fs::read(&tmp_path).await;
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        let val = res?;
+        let val = self
+            .call_with_cleanup("screenshot", payload, Some(tmp_guard.path().to_path_buf()))
+            .await?;
+        let bytes_res = tokio::fs::read(tmp_guard.path()).await;
+        tmp_guard.remove().await;
         read_screenshot_response(val, ctl_fmt, Some(bytes_res)).await
     }
 
@@ -390,7 +448,7 @@ impl TransportPool {
 pub fn discover_remoteman_ctl() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("REMOTEMAN_CTL_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(p);
-        if path.is_file() {
+        if is_executable_file(&path) {
             return Some(path);
         }
     }
@@ -404,7 +462,7 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
         && let Some(dir) = rm.parent()
     {
         let sibling = dir.join(bin_name("remoteman-ctl"));
-        if sibling.is_file() {
+        if is_executable_file(&sibling) {
             return Some(sibling);
         }
     }
@@ -413,7 +471,7 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
         let candidate = PathBuf::from(pf)
             .join("Guesthouse")
             .join(bin_name("remoteman-ctl"));
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -426,11 +484,45 @@ pub fn discover_remoteman_ctl() -> Option<PathBuf> {
         ".cache/remoteman-ctl/target/debug/remoteman-ctl",
     ] {
         let candidate = home.join(rel);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+/// Returns `true` when `path` resolves to a regular file executable by the current process.
+/// On Unix, verifies regular-file metadata (following symlinks, rejecting directories), at least
+/// one execute permission bit, and effective `X_OK` permission via POSIX `access(2)`.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        const X_OK: std::ffi::c_int = 1;
+        unsafe extern "C" {
+            fn access(path: *const std::ffi::c_char, amode: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub(crate) fn discover_bundled_binary(base: &str) -> Option<PathBuf> {
@@ -438,14 +530,14 @@ pub(crate) fn discover_bundled_binary(base: &str) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let file = bin_name(base);
     let sibling = dir.join(&file);
-    if sibling.is_file() {
+    if is_executable_file(&sibling) {
         return Some(sibling);
     }
     #[cfg(target_os = "macos")]
     if let Some(helpers) = dir
         .parent()
         .map(|contents| contents.join("Helpers").join(&file))
-        && helpers.is_file()
+        && is_executable_file(&helpers)
     {
         return Some(helpers);
     }
@@ -457,7 +549,7 @@ pub fn which_in_path(name: &str) -> Option<PathBuf> {
     let file_name = bin_name(name);
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(&file_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -469,5 +561,204 @@ fn bin_name(base: &str) -> String {
         format!("{base}.exe")
     } else {
         base.to_owned()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn cancelled_remoteman_ctl_resize_drops_child_so_next_calls_never_read_stale_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let started_800 = dir.path().join("started_800");
+        let mock_ctl = dir.path().join("remoteman-ctl");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"connect"'*)
+      printf '{{"id":%s,"ok":true,"connected":true}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":800'*)
+      printf 'started\n' > "{started}"
+      sleep 0.2
+      printf '{{"id":%s,"ok":true,"width":800,"height":600}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":1024'*)
+      printf '{{"id":%s,"ok":true,"width":1024,"height":768}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":1280'*)
+      printf '{{"id":%s,"ok":true,"width":1280,"height":720}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"disconnect"'*)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      exit 0
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      ;;
+  esac
+done
+"#,
+            started = started_800.display(),
+        );
+        std::fs::write(&mock_ctl, script).unwrap();
+        std::fs::set_permissions(&mock_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let transport = Arc::new(RemotemanCtlTransport::new(
+            mock_ctl,
+            DisplayEndpoint {
+                addr: "127.0.0.1:7791".into(),
+                lan_addr: None,
+                fingerprint: None,
+                state_dir: None,
+                placement: None,
+                relay: None,
+                relay_token: None,
+                relay_tls: None,
+                relay_tls_fp: None,
+            },
+        ));
+
+        let t_cancel = transport.clone();
+        let resize_800 = tokio::spawn(async move {
+            t_cancel
+                .resize(ResizeRequest {
+                    width: 800,
+                    height: 600,
+                    scale: None,
+                    refresh: None,
+                })
+                .await
+        });
+
+        let wait_start = Instant::now();
+        while !started_800.exists() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "mock remoteman-ctl never received resize(800)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!resize_800.is_finished());
+        resize_800.abort();
+        assert!(resize_800.await.unwrap_err().is_cancelled());
+
+        let r1 = transport
+            .resize(ResizeRequest {
+                width: 1024,
+                height: 768,
+                scale: None,
+                refresh: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!((r1.width, r1.height), (1024, 768));
+
+        let r2 = transport
+            .resize(ResizeRequest {
+                width: 1280,
+                height: 720,
+                scale: None,
+                refresh: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!((r2.width, r2.height), (1280, 720));
+
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_remoteman_ctl_screenshot_removes_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path_record = dir.path().join("out_path.txt");
+        let mock_ctl = dir.path().join("remoteman-ctl");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"connect"'*)
+      printf '{{"id":%s,"ok":true,"connected":true}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"screenshot"'*)
+      out_path=$(printf '%s\n' "$line" | sed -n 's/.*"out_path":"\([^"]*\)".*/\1/p')
+      printf 'FAKE-JPEG-DATA' > "$out_path"
+      printf '%s\n' "$out_path" > "{record}.tmp"
+      mv "{record}.tmp" "{record}"
+      sleep 2 </dev/null >/dev/null 2>&1
+      printf '{{"id":%s,"ok":true,"format":"jpeg","width":640,"height":480}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"disconnect"'*)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      exit 0
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      ;;
+  esac
+done
+"#,
+            record = out_path_record.display(),
+        );
+        std::fs::write(&mock_ctl, script).unwrap();
+        std::fs::set_permissions(&mock_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let transport = Arc::new(RemotemanCtlTransport::new(
+            mock_ctl,
+            DisplayEndpoint {
+                addr: "127.0.0.1:7791".into(),
+                lan_addr: None,
+                fingerprint: None,
+                state_dir: None,
+                placement: None,
+                relay: None,
+                relay_token: None,
+                relay_tls: None,
+                relay_tls_fp: None,
+            },
+        ));
+
+        let t_cancel = transport.clone();
+        let shot_task = tokio::spawn(async move {
+            t_cancel
+                .screenshot(ScreenshotParams {
+                    format: ImageFormat::Jpeg,
+                    quality: Some(80),
+                    max_width: Some(640),
+                })
+                .await
+        });
+
+        let wait_start = Instant::now();
+        while !out_path_record.exists() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "mock remoteman-ctl never wrote screenshot temp file"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let out_path = PathBuf::from(std::fs::read_to_string(&out_path_record).unwrap().trim());
+        assert!(
+            out_path.exists(),
+            "expected mock screenshot file to exist before cancellation: {}",
+            out_path.display()
+        );
+        assert!(!shot_task.is_finished());
+
+        shot_task.abort();
+        assert!(shot_task.await.unwrap_err().is_cancelled());
+
+        assert!(
+            !out_path.exists(),
+            "temp screenshot file must be deleted when screenshot future is cancelled: {}",
+            out_path.display()
+        );
+
+        transport.close().await;
     }
 }

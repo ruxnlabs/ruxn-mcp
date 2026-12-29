@@ -1,10 +1,14 @@
 //! Shared v1 contract types, HTTP header constants, and input validation.
 
+pub mod exec;
 pub mod input;
+pub mod redact;
 pub mod target;
 pub mod validate;
 
+pub use exec::*;
 pub use input::*;
+pub use redact::*;
 pub use target::*;
 pub use validate::*;
 

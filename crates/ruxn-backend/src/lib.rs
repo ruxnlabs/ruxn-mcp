@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ruxn_api::{
-    CapabilitiesResponse, ClipboardRequest, CreateSnapshotRequest, CreateTargetRequest,
-    GpuShareResponse, InputRequest, InputResponse, PowerAction, PowerResponse, ResizeRequest,
-    ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
-    StreamTokenRequest, StreamTokenResponse, Target, ValidationError,
+    CapabilitiesResponse, ClipboardRequest, CpRequest, CpResponse, CreateSnapshotRequest,
+    CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse, InputRequest, InputResponse,
+    PowerAction, PowerResponse, ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams,
+    SnapshotInfo, StepRequest, StreamTokenRequest, StreamTokenResponse, Target, ValidationError,
 };
 
 pub use http::HttpFleetBackend;
@@ -28,6 +28,8 @@ pub enum BackendError {
     NotSupported(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("conflict: {0}")]
@@ -107,6 +109,16 @@ pub trait Backend: Send + Sync {
         req: StreamTokenRequest,
     ) -> BackendResult<StreamTokenResponse>;
     async fn gpu_share(&self) -> BackendResult<GpuShareResponse>;
+    async fn exec_target(&self, id: &str, _req: ExecRequest) -> BackendResult<ExecResponse> {
+        Err(BackendError::NotSupported(format!(
+            "exec is not supported for target '{id}'"
+        )))
+    }
+    async fn cp_target(&self, id: &str, _req: CpRequest) -> BackendResult<CpResponse> {
+        Err(BackendError::NotSupported(format!(
+            "cp is not supported for target '{id}'"
+        )))
+    }
     /// Opens pairing for a target's remote view and holds it. Only a backend on the computer the
     /// target runs on can: the answer to a device that asks has to come from a person there.
     async fn open_pairing(&self, id: &str, _seconds: u64) -> BackendResult<Pairing> {

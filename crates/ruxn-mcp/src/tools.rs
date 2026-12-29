@@ -1,10 +1,13 @@
-//! 10 VLM-friendly MCP tool definitions and dispatch.
+//! Core MCP tool definitions and dispatch.
+
+use std::collections::BTreeMap;
 
 use base64::Engine;
 use ruxn_api::{
-    ClipboardRequest, CoordSpace, CreateSnapshotRequest, CreateTargetRequest, ImageFormat,
-    InputAction, InputRequest, PowerAction, ResizeRequest, ScreenshotData, ScreenshotParams,
-    StepRequest, StreamMode, StreamTokenRequest,
+    ClipboardRequest, CoordSpace, CpDirection, CpRequest, CreateSnapshotRequest,
+    CreateTargetRequest, ExecRedactor, ExecRequest, ImageFormat, InputAction, InputRequest,
+    PowerAction, ResizeRequest, ScreenshotData, ScreenshotParams, StepRequest, StreamMode,
+    StreamTokenRequest, scrub_env_api_key,
 };
 use ruxn_backend::{Backend, BackendError};
 use schemars::{JsonSchema, schema_for};
@@ -162,6 +165,41 @@ struct HumanTakeoverArgs {
     mode: StreamMode,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct ExecArgs {
+    #[serde(alias = "vm")]
+    target_id: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    desktop: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CpArgs {
+    #[serde(alias = "vm")]
+    target_id: String,
+    direction: CpDirection,
+    folder: String,
+    host_path: String,
+    guest_path: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
 pub(crate) fn schema_json<T: JsonSchema>() -> Value {
     let mut s = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"}));
     if let Some(obj) = s.as_object_mut() {
@@ -221,6 +259,16 @@ pub fn list_tool_definitions() -> Vec<Value> {
             "gpu_share",
             "Read GPU utilization and VRAM share per running VM.",
             schema_json::<EmptyArgs>(),
+        ),
+        tool_def(
+            "exec",
+            "Run a command directly in a running VM via the guest agent (no shell; pass command and args separately). Requires allow-mcp-exec on the VM (and allow-mcp-admin when admin is true). Stdout and stderr are each capped at 32 KiB (truncated=true when cut). Default timeout is 600000 ms (max 600000 ms). A command can be given a shorter timeout_ms. Without wait_ms the time includes the wait for the guest's agent, and the message of a timeout says so when nothing was started. Set desktop to true for a program that opens a window or talks to the desktop. Set wait_ms (max 600000) after starting a VM to wait until it answers.",
+            schema_json::<ExecArgs>(),
+        ),
+        tool_def(
+            "cp",
+            "Copy a single file between an allowlisted host folder and a running VM (direction: upload copies host->guest and requires read/read_write mode; download copies guest->host and requires write/read_write mode). host_path is relative to the allowlisted folder. Default timeout is 120000 ms (max 600000 ms). Set wait_ms (max 600000) after starting a VM to wait until it answers.",
+            schema_json::<CpArgs>(),
         ),
     ]
 }
@@ -406,6 +454,50 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
             .gpu_share()
             .await
             .map(|g| ToolResult::text(json!(g))),
+        "exec" => {
+            let a: ExecArgs = match parse_args(args) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let req = ExecRequest {
+                command: a.command,
+                args: a.args,
+                cwd: a.cwd,
+                env: a.env,
+                admin: a.admin,
+                desktop: a.desktop,
+                timeout_ms: a.timeout_ms,
+                wait_ms: a.wait_ms,
+            };
+            let redactor = ExecRedactor::from_request(&req);
+            return match backend.exec_target(&a.target_id, req).await {
+                Ok(r) => ToolResult::text(json!(r)),
+                Err(e) => ToolResult::err(sanitize_exec_error(&e, &redactor)),
+            };
+        }
+        "cp" => {
+            let a: CpArgs = match parse_args(args) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            return match backend
+                .cp_target(
+                    &a.target_id,
+                    CpRequest {
+                        direction: a.direction,
+                        folder: a.folder,
+                        host_path: a.host_path,
+                        guest_path: a.guest_path,
+                        timeout_ms: a.timeout_ms,
+                        wait_ms: a.wait_ms,
+                    },
+                )
+                .await
+            {
+                Ok(r) => ToolResult::text(json!(r)),
+                Err(e) => ToolResult::err(sanitize_cp_error(&e)),
+            };
+        }
         other => return ToolResult::err(format!("unknown tool '{other}'")),
     };
     res.unwrap_or_else(|e| ToolResult::err(sanitize_error(&e)))
@@ -417,11 +509,178 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ToolResult
 }
 
 pub(crate) fn sanitize_error(err: &BackendError) -> String {
-    let raw = err.to_string();
-    if let Ok(key) = std::env::var("RUXN_API_KEY")
-        && !key.is_empty()
+    sanitize_exec_error(err, &ExecRedactor::empty())
+}
+
+fn sanitize_cp_error(err: &BackendError) -> String {
+    let (variant_prefix, inner, fallback) = match err {
+        BackendError::NotSupported(m) => (
+            "not supported",
+            m.as_str(),
+            "copy is not supported (<redacted>)",
+        ),
+        BackendError::NotFound(m) => (
+            "not found",
+            m.as_str(),
+            "copy target not found (<redacted>)",
+        ),
+        BackendError::Forbidden(m) => ("forbidden", m.as_str(), "copy denied (<redacted>)"),
+        BackendError::InvalidInput(m) => {
+            ("invalid input", m.as_str(), "copy rejected (<redacted>)")
+        }
+        BackendError::Conflict(m) => ("conflict", m.as_str(), "copy failed (<redacted>)"),
+        BackendError::Timeout(m) => ("timeout", m.as_str(), "copy timed out (<redacted>)"),
+        BackendError::Transport(m) => ("transport error", m.as_str(), "copy failed (<redacted>)"),
+        BackendError::Provider(m) => ("provider error", m.as_str(), "copy failed (<redacted>)"),
+    };
+    if inner.starts_with("target '")
+        && inner.ends_with("' is a physical/remote host without Guesthouse guest agent support")
     {
-        return raw.replace(&key, "<redacted>");
+        return format!(
+            "{variant_prefix}: target is a physical/remote host without Guesthouse guest agent support"
+        );
     }
-    raw
+    let scrubbed = scrub_env_api_key(inner);
+    if let Some((status, rest)) = scrubbed
+        .strip_prefix("HTTP ")
+        .and_then(|s| s.split_once(": "))
+        && !status.is_empty()
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+    {
+        let safe_rest = ruxn_api::sanitize_cp_peer_diagnostic(rest, fallback);
+        return format!("{variant_prefix}: HTTP {status}: {safe_rest}");
+    }
+    let safe = ruxn_api::sanitize_cp_peer_diagnostic(&scrubbed, fallback);
+    format!("{variant_prefix}: {safe}")
+}
+
+fn sanitize_exec_error(err: &BackendError, redactor: &ExecRedactor) -> String {
+    if redactor.has_secrets() {
+        return sanitize_exec_sensitive_error(err);
+    }
+    scrub_env_api_key(&err.to_string())
+}
+
+fn sanitize_exec_sensitive_error(err: &BackendError) -> String {
+    let (variant_prefix, inner) = match err {
+        BackendError::NotSupported(m) => ("not supported", m.as_str()),
+        BackendError::NotFound(m) => ("not found", m.as_str()),
+        BackendError::Forbidden(m) => ("forbidden", m.as_str()),
+        BackendError::InvalidInput(m) => ("invalid input", m.as_str()),
+        BackendError::Conflict(m) => ("conflict", m.as_str()),
+        BackendError::Timeout(m) => ("timeout", m.as_str()),
+        BackendError::Transport(m) => ("transport error", m.as_str()),
+        BackendError::Provider(m) => ("provider error", m.as_str()),
+    };
+    let canonical = canonical_static_exec_error(inner).unwrap_or(match err {
+        BackendError::NotSupported(_) => "exec is not supported (<redacted>)",
+        BackendError::NotFound(_) => "exec target not found (<redacted>)",
+        BackendError::Forbidden(_) => "exec denied (<redacted>)",
+        BackendError::InvalidInput(_) => "exec rejected (<redacted>)",
+        BackendError::Conflict(_) => "exec failed (<redacted>)",
+        BackendError::Timeout(_) => "exec timed out (<redacted>)",
+        BackendError::Transport(_) => "exec failed (<redacted>)",
+        BackendError::Provider(_) => "exec failed (<redacted>)",
+    });
+    format!("{variant_prefix}: {canonical}")
+}
+
+fn canonical_static_exec_error(inner: &str) -> Option<&'static str> {
+    if let Some(exact) = ruxn_api::known_safe_peer_diagnostic(inner) {
+        return Some(exact);
+    }
+    if let Some((_, rest)) = inner.strip_prefix("HTTP ").and_then(|s| s.split_once(": "))
+        && let Some(exact) = ruxn_api::known_safe_peer_diagnostic(rest)
+    {
+        return Some(exact);
+    }
+    const SAFE_EXACT: &[&str] = &[
+        "command cannot be empty",
+        "command cannot contain NUL byte",
+        "args cannot contain NUL byte",
+        "cwd cannot be empty",
+        "cwd cannot contain NUL byte",
+        "env key must be non-empty and cannot contain '=' or NUL byte",
+        "env value cannot contain NUL byte",
+        "desktop and admin cannot be combined: the desktop session is its user's, without administrator rights",
+        "failed to serialize exec request",
+        "failed to serialize mcp-agent request",
+        "mcp-agent request write timed out",
+        "mcp-agent exited without output",
+        "mcp-agent emitted invalid UTF-8",
+        "mcp-agent response missing boolean 'ok' field",
+        "mcp-agent success response missing 'result' field",
+        "missing mcp-agent stdin",
+        "missing mcp-agent stdout",
+        "missing mcp-agent stderr",
+        "mcp-agent denied exec (<redacted>)",
+        "mcp-agent rejected exec size limit (<redacted>)",
+        "mcp-agent rejected exec arguments (<redacted>)",
+        "mcp-agent target not found (<redacted>)",
+        "mcp-agent does not support exec (<redacted>)",
+        "mcp-agent failed during exec (<redacted>)",
+        "mcp-agent failed (stderr truncated) (<redacted>)",
+        "write to mcp-agent failed during exec (<redacted>)",
+        "read from mcp-agent failed during exec (<redacted>)",
+        "invalid JSON from mcp-agent during exec (<redacted>)",
+        "failed to decode mcp-agent result during exec (<redacted>)",
+        "spawn guesthouse-vm mcp-agent failed during exec (<redacted>)",
+        "http request failed during exec (<redacted>)",
+        "http request timed out during exec (<redacted>)",
+        "failed to decode json response during exec (<redacted>)",
+        "remote backend does not support exec (<redacted>)",
+        "remote backend denied exec (<redacted>)",
+        "remote target not found (<redacted>)",
+        "remote backend rejected exec (<redacted>)",
+        "remote backend reported conflict for exec (<redacted>)",
+        "remote exec timed out (<redacted>)",
+        "remote exec failed (<redacted>)",
+    ];
+    if let Some(&exact) = SAFE_EXACT.iter().find(|&&s| s == inner) {
+        return Some(exact);
+    }
+    if inner.starts_with("target length must be ") {
+        return Some("target length must be 1..=128");
+    }
+    if inner.starts_with("target cannot start with ") {
+        return Some("target cannot start with '-' or contain '..'");
+    }
+    if inner == "target contains disallowed characters" {
+        return Some("target contains disallowed characters");
+    }
+    if inner.starts_with("timeout_ms must be ") {
+        return Some("timeout_ms must be 1..=600000");
+    }
+    if inner.starts_with("wait_ms must be ") {
+        return Some("wait_ms must be 1..=600000");
+    }
+    if inner.starts_with("exec request exceeds ") {
+        return Some("exec request exceeds 65536 bytes");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_and_cp_say_when_to_ask_for_the_desktop_and_for_a_wait() {
+        let tools = list_tool_definitions();
+        let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+        for (name, fields) in [("exec", &["desktop", "wait_ms"][..]), ("cp", &["wait_ms"])] {
+            for field in fields {
+                let description = tool(name)["description"].as_str().unwrap();
+                assert!(
+                    description.contains(&format!("Set {field}")),
+                    "{description}"
+                );
+                let schema = &tool(name)["inputSchema"];
+                assert!(schema["properties"].get(field).is_some(), "{schema}");
+                assert!(!schema["required"].to_string().contains(field), "{schema}");
+            }
+        }
+    }
 }

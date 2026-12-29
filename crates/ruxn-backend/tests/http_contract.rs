@@ -7,12 +7,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ruxn_api::{
-    ApiErrorBody, CapabilitiesResponse, ClipboardRequest, CoordSpace, CreateSnapshotRequest,
-    CreateTargetRequest, GpuCardShare, GpuShareResponse, HEADER_CAPTURE_US, HEADER_DISPLAY_HEIGHT,
-    HEADER_DISPLAY_WIDTH, HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY, ImageFormat, InputAction,
-    InputRequest, InputResponse, MouseButton, PowerAction, PowerResponse, ResizeRequest,
-    ResizeResponse, ScreenshotParams, SnapshotInfo, StepRequest, StreamMode, StreamTokenRequest,
-    StreamTokenResponse, Target, TargetKind, TargetState,
+    ApiErrorBody, CapabilitiesResponse, ClipboardRequest, CoordSpace, CpDirection, CpRequest,
+    CpResponse, CreateSnapshotRequest, CreateTargetRequest, ExecRequest, ExecResponse,
+    GpuCardShare, GpuShareResponse, HEADER_CAPTURE_US, HEADER_DISPLAY_HEIGHT, HEADER_DISPLAY_WIDTH,
+    HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY, ImageFormat, InputAction, InputRequest,
+    InputResponse, McpFolderMode, McpFolderSummary, MouseButton, PowerAction, PowerResponse,
+    ResizeRequest, ResizeResponse, ScreenshotParams, SnapshotInfo, StepRequest, StreamMode,
+    StreamTokenRequest, StreamTokenResponse, Target, TargetKind, TargetState,
 };
 use ruxn_backend::{Backend, BackendError, HttpFleetBackend};
 use serde::Deserialize;
@@ -58,6 +59,11 @@ async fn get_targets(State(s): State<Shared>, headers: HeaderMap) -> Json<Vec<Ta
         os: Some("windows".into()),
         display: None,
         capabilities: vec!["lifecycle".into(), "observe".into()],
+        mcp_folders: vec![McpFolderSummary {
+            name: "in".into(),
+            mode: McpFolderMode::Read,
+            hidden: false,
+        }],
         gpu_share: None,
     }])
 }
@@ -88,6 +94,7 @@ async fn post_targets(
             os: Some("windows".into()),
             display: None,
             capabilities: vec!["lifecycle".into()],
+            mcp_folders: vec![],
             gpu_share: None,
         }),
     )
@@ -288,6 +295,70 @@ async fn get_gpu_share(State(s): State<Shared>, headers: HeaderMap) -> Json<GpuS
     })
 }
 
+async fn post_exec(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ExecRequest>,
+) -> Response {
+    record(&s, &format!("POST /v1/targets/{id}/exec"), &headers);
+    assert!(
+        !headers.contains_key(HEADER_IDEMPOTENCY_KEY),
+        "exec must never send Idempotency-Key"
+    );
+    if id == "forbidden" {
+        let echoed = req.env.values().next().cloned().unwrap_or_default();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorBody {
+                code: "forbidden".into(),
+                message: format!("exec disabled {echoed}"),
+            }),
+        )
+            .into_response();
+    }
+    Json(ExecResponse {
+        exit_code: Some(0),
+        error: None,
+        duration_ms: 12,
+        stdout: format!("ran {}", req.command),
+        stderr: String::new(),
+        truncated: false,
+        message: None,
+        killed_children: false,
+    })
+    .into_response()
+}
+
+async fn post_cp(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<CpRequest>,
+) -> Response {
+    record(&s, &format!("POST /v1/targets/{id}/cp"), &headers);
+    assert!(
+        !headers.contains_key(HEADER_IDEMPOTENCY_KEY),
+        "cp must never send Idempotency-Key"
+    );
+    if id == "forbidden" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorBody {
+                code: "forbidden".into(),
+                message: format!("folder '{}' denied", req.folder),
+            }),
+        )
+            .into_response();
+    }
+    Json(CpResponse {
+        bytes: 2048,
+        error: None,
+        message: None,
+    })
+    .into_response()
+}
+
 #[tokio::test]
 async fn http_fleet_backend_covers_all_v1_endpoints() {
     let state = Shared::default();
@@ -310,6 +381,8 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
         .route("/v1/targets/{id}/resize", post(post_resize))
         .route("/v1/targets/{id}/clipboard", post(post_clipboard))
         .route("/v1/targets/{id}/stream-token", post(post_stream_token))
+        .route("/v1/targets/{id}/exec", post(post_exec))
+        .route("/v1/targets/{id}/cp", post(post_cp))
         .route("/v1/gpu-share", get(get_gpu_share))
         .with_state(state.clone());
 
@@ -460,6 +533,83 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
         .unwrap();
     assert_eq!(tok.mode, StreamMode::Control);
     assert_eq!(backend.gpu_share().await.unwrap().cards.len(), 1);
+
+    let exec_ok = backend
+        .exec_target(
+            "t1",
+            ExecRequest {
+                command: "/bin/echo".into(),
+                args: vec!["ok".into()],
+                cwd: None,
+                env: Default::default(),
+                admin: false,
+                desktop: false,
+                timeout_ms: Some(10_000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_ok.exit_code, Some(0));
+    assert_eq!(exec_ok.stdout, "ran /bin/echo");
+
+    let secret_env = "http-secret-value-42";
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("TOKEN".into(), secret_env.into());
+    let exec_403 = backend
+        .exec_target(
+            "forbidden",
+            ExecRequest {
+                command: "/bin/echo".into(),
+                args: vec![],
+                cwd: None,
+                env,
+                admin: false,
+                desktop: false,
+                timeout_ms: Some(10_000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(exec_403, BackendError::Forbidden(_)));
+    assert!(
+        !exec_403.to_string().contains(secret_env),
+        "leaked env secret in HTTP error: {exec_403}"
+    );
+
+    let cp_ok = backend
+        .cp_target(
+            "t1",
+            CpRequest {
+                direction: CpDirection::Upload,
+                folder: "in".into(),
+                host_path: "a.bin".into(),
+                guest_path: "/tmp/a.bin".into(),
+                timeout_ms: Some(10_000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_ok.bytes, 2048);
+
+    let cp_403 = backend
+        .cp_target(
+            "forbidden",
+            CpRequest {
+                direction: CpDirection::Download,
+                folder: "out".into(),
+                host_path: "b.bin".into(),
+                guest_path: "/tmp/b.bin".into(),
+                timeout_ms: Some(10_000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cp_403, BackendError::Forbidden(_)));
+
     backend.delete_target("t1").await.unwrap();
 
     let s = state.lock().unwrap();
@@ -469,5 +619,291 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
             .iter()
             .all(|h| h == "Bearer super-secret-key")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_exec_and_cp_do_not_follow_307_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RedirectCounts {
+        exec_posts: AtomicUsize,
+        cp_posts: AtomicUsize,
+    }
+
+    let counts = Arc::new(RedirectCounts::default());
+
+    let exec_redirect = {
+        let c = counts.clone();
+        move || {
+            let c = c.clone();
+            async move {
+                c.exec_posts.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(
+                        axum::http::header::LOCATION,
+                        HeaderValue::from_static("/v1/targets/redirected/exec"),
+                    )],
+                )
+            }
+        }
+    };
+    let exec_target_route = {
+        let c = counts.clone();
+        move || {
+            let c = c.clone();
+            async move {
+                c.exec_posts.fetch_add(1, Ordering::SeqCst);
+                Json(ExecResponse {
+                    exit_code: Some(0),
+                    error: None,
+                    duration_ms: 1,
+                    stdout: "replayed".into(),
+                    stderr: String::new(),
+                    truncated: false,
+                    message: None,
+                    killed_children: false,
+                })
+            }
+        }
+    };
+    let cp_redirect = {
+        let c = counts.clone();
+        move || {
+            let c = c.clone();
+            async move {
+                c.cp_posts.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(
+                        axum::http::header::LOCATION,
+                        HeaderValue::from_static("/v1/targets/redirected/cp"),
+                    )],
+                )
+            }
+        }
+    };
+    let cp_target_route = {
+        let c = counts.clone();
+        move || {
+            let c = c.clone();
+            async move {
+                c.cp_posts.fetch_add(1, Ordering::SeqCst);
+                Json(CpResponse {
+                    bytes: 1,
+                    error: None,
+                    message: None,
+                })
+            }
+        }
+    };
+
+    let app = Router::new()
+        .route("/v1/targets/redirected/exec", post(exec_target_route))
+        .route("/v1/targets/{id}/exec", post(exec_redirect))
+        .route("/v1/targets/redirected/cp", post(cp_target_route))
+        .route("/v1/targets/{id}/cp", post(cp_redirect));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let backend = HttpFleetBackend::new(format!("http://{addr}"), None).unwrap();
+
+    let exec_err = backend
+        .exec_target(
+            "t1",
+            ExecRequest {
+                command: "/bin/true".into(),
+                args: vec![],
+                cwd: None,
+                env: Default::default(),
+                admin: false,
+                desktop: false,
+                timeout_ms: Some(5000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(exec_err, BackendError::Transport(_)), "{exec_err}");
+    assert!(exec_err.to_string().contains("307"), "{exec_err}");
+    assert_eq!(
+        counts.exec_posts.load(Ordering::SeqCst),
+        1,
+        "exec POST must not be replayed across 307 redirect"
+    );
+
+    let cp_err = backend
+        .cp_target(
+            "t1",
+            CpRequest {
+                direction: CpDirection::Upload,
+                folder: "in".into(),
+                host_path: "a.bin".into(),
+                guest_path: "/tmp/a.bin".into(),
+                timeout_ms: Some(5000),
+                wait_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cp_err, BackendError::Transport(_)), "{cp_err}");
+    assert!(cp_err.to_string().contains("307"), "{cp_err}");
+    assert_eq!(
+        counts.cp_posts.load(Ordering::SeqCst),
+        1,
+        "cp POST must not be replayed across 307 redirect"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_list_targets_allows_large_fleet_payload_over_256kib() {
+    let targets: Vec<Target> = (0..2_500)
+        .map(|i| Target {
+            id: format!("vm-{i:04}"),
+            name: format!("Fleet Worker VM {i:04}"),
+            kind: TargetKind::Linux,
+            state: TargetState::Running,
+            os: Some("linux".into()),
+            display: None,
+            capabilities: vec![
+                "lifecycle".into(),
+                "observe".into(),
+                "input".into(),
+                "exec".into(),
+            ],
+            mcp_folders: vec![McpFolderSummary {
+                name: "workspace".into(),
+                mode: McpFolderMode::ReadWrite,
+                hidden: true,
+            }],
+            gpu_share: None,
+        })
+        .collect();
+    let payload_bytes = serde_json::to_vec(&targets).unwrap().len();
+    assert!(
+        payload_bytes > 256 * 1024,
+        "test fixture must exceed 256 KiB (was {payload_bytes} bytes)"
+    );
+
+    let shared_targets = Arc::new(targets);
+    let app = Router::new().route(
+        "/v1/targets",
+        get({
+            let t = shared_targets.clone();
+            move || {
+                let t = t.clone();
+                async move { Json((*t).clone()) }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let backend = HttpFleetBackend::new(format!("http://{addr}"), None).unwrap();
+    let got = backend.list_targets().await.unwrap();
+    assert_eq!(got.len(), 2_500);
+    assert_eq!(got[0].id, "vm-0000");
+    assert_eq!(got[2_499].id, "vm-2499");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_exec_allows_two_32kib_escaped_streams_and_rejects_over_512kib() {
+    let stream = "\u{0001}".repeat(ruxn_api::MCP_STREAM_LIMIT);
+    let ok_resp = ExecResponse {
+        exit_code: Some(0),
+        error: None,
+        duration_ms: 20,
+        stdout: stream.clone(),
+        stderr: stream,
+        truncated: false,
+        message: None,
+        killed_children: false,
+    };
+    let ok_wire_len = serde_json::to_vec(&ok_resp).unwrap().len();
+    assert!(
+        ok_wire_len > 256 * 1024 && ok_wire_len < 512 * 1024,
+        "expected ~393 KiB JSON, got {ok_wire_len} bytes"
+    );
+
+    let over_resp = ExecResponse {
+        exit_code: Some(0),
+        error: None,
+        duration_ms: 1,
+        stdout: "a".repeat(512 * 1024 + 64),
+        stderr: String::new(),
+        truncated: false,
+        message: None,
+        killed_children: false,
+    };
+    assert!(serde_json::to_vec(&over_resp).unwrap().len() > 512 * 1024);
+
+    let ok_shared = Arc::new(ok_resp);
+    let over_shared = Arc::new(over_resp);
+    let app = Router::new()
+        .route(
+            "/v1/targets/escaped/exec",
+            post({
+                let r = ok_shared.clone();
+                move || {
+                    let r = r.clone();
+                    async move { Json((*r).clone()) }
+                }
+            }),
+        )
+        .route(
+            "/v1/targets/oversized/exec",
+            post({
+                let r = over_shared.clone();
+                move || {
+                    let r = r.clone();
+                    async move { Json((*r).clone()) }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let backend = HttpFleetBackend::new(format!("http://{addr}"), None).unwrap();
+    let req = || ExecRequest {
+        command: "/bin/cat".into(),
+        args: vec![],
+        cwd: None,
+        env: Default::default(),
+        admin: false,
+        desktop: false,
+        timeout_ms: Some(5000),
+        wait_ms: None,
+    };
+
+    let got = backend.exec_target("escaped", req()).await.unwrap();
+    assert_eq!(got.exit_code, Some(0));
+    assert!(!got.truncated);
+    assert_eq!(got.stdout.len(), ruxn_api::MCP_STREAM_LIMIT);
+    assert_eq!(got.stderr.len(), ruxn_api::MCP_STREAM_LIMIT);
+    assert!(got.stdout.bytes().all(|b| b == 1));
+    assert!(got.stderr.bytes().all(|b| b == 1));
+
+    let err = backend.exec_target("oversized", req()).await.unwrap_err();
+    assert!(matches!(err, BackendError::Transport(_)), "{err}");
+    assert!(err.to_string().contains("limit"), "{err}");
+
     server.abort();
 }

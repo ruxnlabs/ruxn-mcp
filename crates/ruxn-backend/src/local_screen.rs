@@ -48,8 +48,13 @@ struct RpcChannel {
 
 impl Drop for RpcChannel {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
+        if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                });
+            }
         }
     }
 }
@@ -101,22 +106,21 @@ impl LocalScreenTransport {
     }
 
     async fn call_once(&self, op: &str, mut payload: Value) -> BackendResult<Value> {
-        self.ensure_connected().await?;
         let mut guard = self.channel.lock().await;
-        let Some(chan) = guard.as_mut() else {
-            return Err(BackendError::Transport(format!(
-                "{NOT_SENT}: not connected"
-            )));
-        };
-        match send_local_rpc(chan, op, &mut payload).await {
+        if guard.is_none() {
+            let connected = open_endpoint(&self.endpoint).await?;
+            *guard = Some(connected);
+        }
+        let mut chan = guard
+            .take()
+            .ok_or_else(|| BackendError::Transport(format!("{NOT_SENT}: not connected")))?;
+        match send_local_rpc(&mut chan, op, &mut payload).await {
             Ok(v) => {
                 chan.last_used = Instant::now();
+                *guard = Some(chan);
                 Ok(v)
             }
-            Err(err) => {
-                *guard = None;
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -146,7 +150,11 @@ async fn open_endpoint(endpoint: &LocalScreenEndpoint) -> BackendResult<RpcChann
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true);
             let mut child = cmd.spawn().map_err(|e| {
-                BackendError::Transport(format!("spawn {} mcp-screen: {e}", vm_bin.display()))
+                tracing::warn!("spawn {} mcp-screen: {e}", vm_bin.display());
+                BackendError::Transport(format!(
+                    "failed to start guesthouse-vm mcp-screen. {}",
+                    crate::providers::guesthouse::IN_THE_LOG
+                ))
             })?;
             let stdin = child
                 .stdin
@@ -446,6 +454,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.dispatched, 2);
+        transport.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_resize_drops_channel_so_next_calls_never_read_stale_response() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let started_800 = dir.path().join("started_800");
+        let mock_bin = dir.path().join("guesthouse-vm");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" != "mcp-screen" ]; then
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"connect"'*)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":800'*)
+      printf 'started\n' > "{started}"
+      sleep 0.2
+      printf '{{"id":%s,"ok":true,"width":800,"height":600}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":1024'*)
+      printf '{{"id":%s,"ok":true,"width":1024,"height":768}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"resize"'*'"width":1280'*)
+      printf '{{"id":%s,"ok":true,"width":1280,"height":720}}\n' "${{id:-1}}"
+      ;;
+    *'"op":"disconnect"'*)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      exit 0
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true}}\n' "${{id:-1}}"
+      ;;
+  esac
+done
+"#,
+            started = started_800.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let transport = Arc::new(LocalScreenTransport::new(LocalScreenEndpoint::Subprocess {
+            vm_bin: mock_bin,
+            machine_id: "vm1".into(),
+        }));
+        transport.ensure_connected().await.unwrap();
+
+        let t_cancel = transport.clone();
+        let resize_800 = tokio::spawn(async move {
+            t_cancel
+                .resize(ResizeRequest {
+                    width: 800,
+                    height: 600,
+                    scale: None,
+                    refresh: None,
+                })
+                .await
+        });
+
+        let wait_start = Instant::now();
+        while !started_800.exists() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "mock mcp-screen never received resize(800)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!resize_800.is_finished());
+        resize_800.abort();
+        assert!(resize_800.await.unwrap_err().is_cancelled());
+
+        let r1 = transport
+            .resize(ResizeRequest {
+                width: 1024,
+                height: 768,
+                scale: None,
+                refresh: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!((r1.width, r1.height), (1024, 768));
+
+        let r2 = transport
+            .resize(ResizeRequest {
+                width: 1280,
+                height: 720,
+                scale: None,
+                refresh: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!((r2.width, r2.height), (1280, 720));
+
         transport.close().await;
     }
 }

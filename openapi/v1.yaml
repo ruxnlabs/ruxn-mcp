@@ -350,6 +350,58 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StreamTokenResponse"
+  /v1/targets/{id}/exec:
+    post:
+      summary: Execute a command inside the target via the guest agent (no shell)
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecRequest"
+      responses:
+        "200":
+          description: Guest command result (including structured guest-side errors such as timeout)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecResponse"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "501":
+          $ref: "#/components/responses/NotSupported"
+  /v1/targets/{id}/cp:
+    post:
+      summary: Copy a single file between an allowlisted host folder and the target
+      parameters:
+        - $ref: "#/components/parameters/TargetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CpRequest"
+      responses:
+        "200":
+          description: File transfer result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CpResponse"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "501":
+          $ref: "#/components/responses/NotSupported"
   /v1/gpu-share:
     get:
       summary: Query GPU utilization and VRAM share across running VMs
@@ -369,6 +421,18 @@ components:
       schema:
         type: string
   responses:
+    InvalidInput:
+      description: Request arguments failed validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
+    Forbidden:
+      description: Operation denied by target MCP policy or folder allowlist
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorBody"
     NotFound:
       description: Target or resource not found
       content:
@@ -419,6 +483,10 @@ components:
         capabilities:
           type: array
           items: { type: string }
+        mcp_folders:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpFolderSummary"
         gpu_share: { $ref: "#/components/schemas/GpuShareSummary" }
     CreateTargetRequest:
       type: object
@@ -544,6 +612,98 @@ components:
                     name: { type: string }
                     summary: { type: string }
         raw_text: { type: string }
+    McpFolderMode:
+      type: string
+      enum: [read, write, read_write]
+    McpFolderSummary:
+      type: object
+      required: [name, mode]
+      properties:
+        name: { type: string }
+        mode: { $ref: "#/components/schemas/McpFolderMode" }
+        hidden: { type: boolean, default: false }
+    ExecErrorKind:
+      type: string
+      enum:
+        - timeout
+        - vm_not_running
+        - agent_unreachable
+        - start_failed
+        - no_desktop_session
+        - busy
+        - cancelled
+        - connection_lost
+    ExecRequest:
+      type: object
+      required: [command]
+      properties:
+        command: { type: string, minLength: 1 }
+        args:
+          type: array
+          items: { type: string }
+          default: []
+        cwd: { type: [string, "null"], minLength: 1 }
+        env:
+          type: object
+          additionalProperties: { type: string }
+          default: {}
+        admin: { type: boolean, default: false }
+        desktop:
+          type: boolean
+          default: false
+          description: >-
+            Run it with the environment of the desktop session that the guest's user is signed in to, so that it can
+            open windows, or fail with no_desktop_session. Cannot be combined with admin. On Windows every command has it.
+        timeout_ms: { type: [integer, "null"], minimum: 1, maximum: 600000, default: 600000 }
+        wait_ms:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 600000
+          description: >-
+            Wait this long for the agent of a target that is starting, and with desktop for the session too. It does
+            not count into timeout_ms.
+    ExecResponse:
+      type: object
+      required: [duration_ms, stdout, stderr, truncated]
+      properties:
+        exit_code: { type: [integer, "null"] }
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/ExecErrorKind"
+            - type: "null"
+        duration_ms: { type: integer, minimum: 0 }
+        stdout: { type: string }
+        stderr: { type: string }
+        truncated: { type: boolean }
+        message: { type: [string, "null"] }
+        killed_children: { type: boolean, default: false }
+    CpDirection:
+      type: string
+      enum: [upload, download]
+    CpRequest:
+      type: object
+      required: [direction, folder, host_path, guest_path]
+      properties:
+        direction: { $ref: "#/components/schemas/CpDirection" }
+        folder: { type: string, minLength: 1, maxLength: 64 }
+        host_path: { type: string, minLength: 1, maxLength: 4096 }
+        guest_path: { type: string, minLength: 1, maxLength: 4096 }
+        timeout_ms: { type: [integer, "null"], minimum: 1, maximum: 600000, default: 120000 }
+        wait_ms:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 600000
+          description: Wait this long for the agent of a target that is starting. It does not count into timeout_ms.
+    CpResponse:
+      type: object
+      required: [bytes]
+      properties:
+        bytes: { type: integer, minimum: 0 }
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/ExecErrorKind"
+            - type: "null"
+        message: { type: [string, "null"] }
     ApiErrorBody:
       type: object
       required: [code, message]

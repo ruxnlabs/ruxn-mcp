@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ruxn_api::{
-    GpuCardShare, GpuShareResponse, MachineGpuShare, SnapshotInfo, Target, TargetKind, TargetState,
+    GpuCardShare, GpuShareResponse, MachineGpuShare, McpFolderMode, McpFolderSummary, SnapshotInfo,
+    Target, TargetKind, TargetState,
 };
 use serde::Deserialize;
 
@@ -17,6 +18,9 @@ pub struct GuesthouseMachineMeta {
     pub name: String,
     pub kind: TargetKind,
     pub allow_mcp: bool,
+    pub allow_mcp_exec: bool,
+    pub allow_mcp_admin: bool,
+    pub mcp_folders: Vec<McpFolderSummary>,
     pub remote_view_port: Option<u16>,
     pub remote_view_fingerprint: Option<String>,
 }
@@ -26,10 +30,21 @@ pub struct GuesthouseTargetEntry {
     pub target: Target,
     pub endpoint: Option<DisplayEndpoint>,
     pub allow_mcp: bool,
+    pub allow_mcp_exec: bool,
+    pub allow_mcp_admin: bool,
+    pub mcp_folders: Vec<McpFolderSummary>,
     pub supports_local_screen: bool,
 }
 
 pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> {
+    // Host filesystem `path` is intentionally omitted here and never exposed in `Target`.
+    #[derive(Deserialize)]
+    struct MachineFolderDoc {
+        name: String,
+        mode: McpFolderMode,
+        #[serde(default)]
+        hidden: bool,
+    }
     #[derive(Deserialize)]
     struct MachineDoc {
         #[serde(default)]
@@ -38,6 +53,12 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         kind: String,
         #[serde(default)]
         allow_mcp: bool,
+        #[serde(default)]
+        allow_mcp_exec: bool,
+        #[serde(default)]
+        allow_mcp_admin: bool,
+        #[serde(default)]
+        mcp_folders: Option<Vec<MachineFolderDoc>>,
         #[serde(default)]
         allow_remote_view: bool,
         #[serde(default)]
@@ -72,6 +93,16 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         "android" => TargetKind::Android,
         _ => TargetKind::Windows,
     };
+    let mcp_folders = m
+        .mcp_folders
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| McpFolderSummary {
+            name: f.name,
+            mode: f.mode,
+            hidden: f.hidden,
+        })
+        .collect();
     Some(GuesthouseMachineMeta {
         id: id.to_owned(),
         name: if m.name.is_empty() {
@@ -81,6 +112,9 @@ pub fn read_machine_meta(id: &str, dir: &Path) -> Option<GuesthouseMachineMeta> 
         },
         kind,
         allow_mcp: m.allow_mcp,
+        allow_mcp_exec: m.allow_mcp_exec,
+        allow_mcp_admin: m.allow_mcp_admin,
+        mcp_folders,
         remote_view_port: rv_port,
         remote_view_fingerprint: fp,
     })
@@ -109,7 +143,13 @@ pub fn parse_list_json_output(
         #[serde(default)]
         running: bool,
         #[serde(default)]
-        allow_mcp: bool,
+        allow_mcp: Option<bool>,
+        #[serde(default)]
+        allow_mcp_exec: Option<bool>,
+        #[serde(default)]
+        allow_mcp_admin: Option<bool>,
+        #[serde(default)]
+        mcp_folders: Option<Vec<McpFolderSummary>>,
         #[serde(default)]
         remote_view: Option<RemoteViewJson>,
     }
@@ -154,6 +194,18 @@ pub fn parse_list_json_output(
             } else {
                 TargetState::Off
             };
+            let allow_mcp = row
+                .allow_mcp
+                .unwrap_or_else(|| meta.is_some_and(|m| m.allow_mcp));
+            let allow_mcp_exec = row
+                .allow_mcp_exec
+                .unwrap_or_else(|| meta.is_some_and(|m| m.allow_mcp_exec));
+            let allow_mcp_admin = row
+                .allow_mcp_admin
+                .unwrap_or_else(|| meta.is_some_and(|m| m.allow_mcp_admin));
+            let mcp_folders = row
+                .mcp_folders
+                .unwrap_or_else(|| meta.map(|m| m.mcp_folders.clone()).unwrap_or_default());
             let target = Target {
                 id: row.id,
                 name: row.name,
@@ -167,12 +219,16 @@ pub fn parse_list_json_output(
                     "snapshots".into(),
                     "gpu_share".into(),
                 ],
+                mcp_folders: mcp_folders.clone(),
                 gpu_share: None,
             };
             GuesthouseTargetEntry {
                 target,
                 endpoint,
-                allow_mcp: row.allow_mcp || meta.is_some_and(|m| m.allow_mcp),
+                allow_mcp,
+                allow_mcp_exec,
+                allow_mcp_admin,
+                mcp_folders,
                 supports_local_screen: true,
             }
         })
@@ -235,6 +291,10 @@ pub fn parse_list_output(
                     "snapshots".into(),
                     "gpu_share".into(),
                 ],
+                mcp_folders: meta_map
+                    .get(id)
+                    .map(|m| m.mcp_folders.clone())
+                    .unwrap_or_default(),
                 gpu_share: None,
             },
             endpoint,
