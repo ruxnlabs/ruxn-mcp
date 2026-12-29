@@ -10,7 +10,17 @@ pub const DEFAULT_CP_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_EXEC_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_AGENT_WAIT_MS: u64 = 600_000;
 pub const MAX_EXEC_PAYLOAD_BYTES: usize = 65_536;
+/// Maximum decoded stdin payload accepted for a single `exec` call (128 KiB).
+/// Encoded as standard base64 (`MAX_EXEC_STDIN_BASE64_BYTES` = 174,764 bytes), this fits
+/// alongside a full 64 KiB `OPEN` frame inside `guesthouse-vm mcp-agent`'s 256 KiB JSON line
+/// while streaming to the guest over multi-frame `DATA`/`CREDIT`.
+pub const MAX_EXEC_STDIN_BYTES: usize = 128 * 1024;
+pub const MAX_EXEC_STDIN_BASE64_BYTES: usize = MAX_EXEC_STDIN_BYTES.div_ceil(3) * 4;
 pub const MAX_PATH_BYTES: usize = 4096;
+/// Capability advertised by `/v1/capabilities` when `POST /v1/targets/{id}/exec` supports `stdin` / `stdin_base64`.
+pub const CAPABILITY_EXEC_STDIN: &str = "exec_stdin";
+/// Capability advertised by `/v1/capabilities` when `POST /v1/targets/{id}/cp` supports `recursive: true`.
+pub const CAPABILITY_CP_RECURSIVE: &str = "cp_recursive";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -67,11 +77,25 @@ pub struct ExecRequest {
     /// On Windows every command has it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop: bool,
+    /// Optional UTF-8 text to pass to the command's stdin (mutually exclusive with `stdin_base64`).
+    /// When omitted or null, stdin is closed immediately (EOF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+    /// Optional standard base64-encoded bytes to pass to the command's stdin (mutually exclusive with `stdin`).
+    /// Use this for binary input or bytes that are not valid UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// How long to wait for the agent of a machine that is starting, before `timeout_ms` begins to count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
+}
+
+impl ExecRequest {
+    pub fn has_stdin(&self) -> bool {
+        self.stdin.is_some() || self.stdin_base64.is_some()
+    }
 }
 
 struct RedactedEnv<'a>(&'a BTreeMap<String, String>);
@@ -95,6 +119,11 @@ impl fmt::Debug for ExecRequest {
             .field("env", &RedactedEnv(&self.env))
             .field("admin", &self.admin)
             .field("desktop", &self.desktop)
+            .field("stdin", &self.stdin.as_ref().map(|_| "<redacted>"))
+            .field(
+                "stdin_base64",
+                &self.stdin_base64.as_ref().map(|_| "<redacted>"),
+            )
             .field("timeout_ms", &self.timeout_ms)
             .field("wait_ms", &self.wait_ms)
             .finish()
@@ -106,12 +135,17 @@ pub(crate) fn is_false(b: &bool) -> bool {
 }
 
 const REDACTED_DIAGNOSTIC: &str = "<redacted: diagnostic contained request input>";
+const V1_AGENT_SOCK_STDIN_SUFFIX: &str = "isn't on agent.sock, which exec stdin requires, so update Guesthouse Tools in the guest and restart the machine.";
+const V1_AGENT_SOCK_STDIN_STATIC: &str = "This guest isn't on agent.sock, which exec stdin requires, so update Guesthouse Tools in the guest and restart the machine.";
 
 /// Compile-time constant diagnostic messages produced by `guesthouse-vm mcp-agent`, `ruxn-api`,
 /// and `ruxn-backend` that never embed user input and remain safe to surface verbatim even when
-/// `env` is supplied.
+/// `stdin`, `stdin_base64`, or `env` is supplied.
 const KNOWN_SAFE_PEER_DIAGNOSTICS: &[&str] = &[
     "The request has a field that its op doesn't take.",
+    "stdin_base64 has to be valid base64 text.",
+    "stdin_base64 is too large: at most 131072 bytes are allowed.",
+    "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest. If it has the newest, shut the machine down and start it again.",
     "The time was up before the command was sent, so nothing was started.",
     "The request isn't a JSON object.",
     "No machine has that id or name, or more than one has the name. Give its id.",
@@ -119,12 +153,21 @@ const KNOWN_SAFE_PEER_DIAGNOSTICS: &[&str] = &[
     "The input ended before a request came.",
     "It was cancelled before a request came.",
     "Guesthouse isn't set up right on this PC.",
+    "stdin and stdin_base64 cannot be combined",
+    "stdin_base64 must be valid standard base64",
+    "exec stdin exceeds 131072 bytes",
     "Windows host local MCP exec/cp is not supported yet",
     "guesthouse-vm CLI is not present on this host",
     "this guesthouse-vm binary does not support 'mcp-agent'; upgrade Guesthouse to use exec/cp",
+    "this guesthouse-vm does not know 'stdin' yet, so nothing was run; upgrade Guesthouse to use it",
     "this guesthouse-vm does not know 'desktop' yet, so nothing was run; upgrade Guesthouse to use it",
     "this guesthouse-vm does not know 'wait_ms' yet, so nothing was run; upgrade Guesthouse to use it",
+    "this guesthouse-vm does not know 'desktop' or 'stdin' yet, so nothing was run; upgrade Guesthouse to use them",
+    "this guesthouse-vm does not know 'wait_ms' or 'stdin' yet, so nothing was run; upgrade Guesthouse to use them",
     "this guesthouse-vm does not know 'desktop' or 'wait_ms' yet, so nothing was run; upgrade Guesthouse to use them",
+    "this guesthouse-vm does not know 'desktop', 'wait_ms' or 'stdin' yet, so nothing was run; upgrade Guesthouse to use them",
+    "remote fleet backend does not advertise 'exec_stdin' support, so nothing was run; upgrade the fleet server",
+    V1_AGENT_SOCK_STDIN_STATIC,
 ];
 
 /// Compile-time constant `cp` diagnostic messages that contain `/` or `\` as part of fixed prose
@@ -132,9 +175,11 @@ const KNOWN_SAFE_PEER_DIAGNOSTICS: &[&str] = &[
 const KNOWN_SAFE_CP_DIAGNOSTICS: &[&str] = &[
     "this guesthouse-vm binary does not support 'mcp-agent'; upgrade Guesthouse to use exec/cp",
     "Windows host local MCP exec/cp is not supported yet",
+    "guest_path must name a concrete target directory (without a trailing '/', '\\', '.' or '..') when host_path is '.'",
     "host_path must be relative and cannot start or end with '/'",
     "host_path cannot contain '\\'",
     "host_path cannot contain '.' or '..' components",
+    "host_path cannot be '.' for recursive download: specify a new subdirectory inside the allowlisted folder",
     "host_path cannot have a Windows drive prefix",
     "target cannot start with '-' or contain '..'",
 ];
@@ -143,10 +188,16 @@ const KNOWN_SAFE_CP_DIAGNOSTICS: &[&str] = &[
 /// refusal/upgrade message (never echoing arbitrary peer bytes).
 pub fn known_safe_peer_diagnostic(text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
-    KNOWN_SAFE_PEER_DIAGNOSTICS
+    if let Some(&exact) = KNOWN_SAFE_PEER_DIAGNOSTICS
         .iter()
         .find(|&&known| known == trimmed)
-        .copied()
+    {
+        return Some(exact);
+    }
+    if trimmed.ends_with(V1_AGENT_SOCK_STDIN_SUFFIX) {
+        return Some(V1_AGENT_SOCK_STDIN_STATIC);
+    }
+    None
 }
 
 /// Static replacement message for `CpResponse.message` when a peer diagnostic contains path-like
@@ -262,7 +313,7 @@ pub fn sanitize_cp_response(resp: &mut CpResponse) {
     }
 }
 
-/// Static replacement message for `ExecResponse.message` when `env` was supplied and the peer
+/// Static replacement message for `ExecResponse.message` when `stdin` was supplied and the peer
 /// returned an unrecognized diagnostic string.
 pub fn static_exec_result_message(error: Option<ExecErrorKind>) -> &'static str {
     match error {
@@ -282,13 +333,14 @@ pub fn static_exec_result_message(error: Option<ExecErrorKind>) -> &'static str 
 
 /// Sanitizes diagnostic strings and structured `ExecResponse.message` fields.
 ///
-/// Whenever non-empty `env` is supplied, untrusted peer diagnostics are NEVER echoed verbatim:
-/// only exact compile-time known-safe refusal/upgrade sentences pass through, and everything else
-/// becomes a static diagnostic while preserving command `stdout`/`stderr` and structured error
-/// kinds. For `cp` (`ExecRedactor::for_cp()`), decoding errors become static and path-like peer
-/// diagnostics are replaced so host paths cannot leak.
+/// Whenever `stdin`, `stdin_base64`, or non-empty `env` is supplied, untrusted peer diagnostics
+/// are NEVER echoed verbatim: only exact compile-time known-safe refusal/upgrade sentences pass
+/// through, and everything else becomes a static diagnostic while preserving command
+/// `stdout`/`stderr` and structured error kinds. For `cp` (`ExecRedactor::for_cp()`), decoding
+/// errors become static and path-like peer diagnostics are replaced so host paths cannot leak.
 #[derive(Clone, Default)]
 pub struct ExecRedactor {
+    has_stdin: bool,
     has_env: bool,
     redact_paths: bool,
 }
@@ -296,6 +348,7 @@ pub struct ExecRedactor {
 impl fmt::Debug for ExecRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExecRedactor")
+            .field("has_stdin", &self.has_stdin)
             .field("has_env", &self.has_env)
             .field("redact_paths", &self.redact_paths)
             .finish()
@@ -311,24 +364,34 @@ impl ExecRedactor {
     /// replaces JSON decode errors with static messages.
     pub fn for_cp() -> Self {
         Self {
+            has_stdin: false,
             has_env: false,
             redact_paths: true,
         }
     }
 
     pub fn from_request(req: &ExecRequest) -> Self {
-        Self::from_env(&req.env)
+        Self::from_parts(&req.env, req.stdin.as_deref(), req.stdin_base64.as_deref())
     }
 
-    pub fn from_env(env: &BTreeMap<String, String>) -> Self {
+    pub fn from_parts(
+        env: &BTreeMap<String, String>,
+        stdin: Option<&str>,
+        stdin_base64: Option<&str>,
+    ) -> Self {
         Self {
+            has_stdin: stdin.is_some() || stdin_base64.is_some(),
             has_env: !env.is_empty(),
             redact_paths: false,
         }
     }
 
+    pub fn has_stdin(&self) -> bool {
+        self.has_stdin
+    }
+
     pub fn has_secrets(&self) -> bool {
-        self.has_env
+        self.has_stdin || self.has_env
     }
 
     pub fn is_path_redacted(&self) -> bool {
@@ -336,12 +399,12 @@ impl ExecRedactor {
     }
 
     pub fn is_restricted(&self) -> bool {
-        self.has_env || self.redact_paths
+        self.has_stdin || self.has_env || self.redact_paths
     }
 
     /// Sanitizes an untrusted peer diagnostic string.
     ///
-    /// Whenever non-empty `env` is present on the request, only exact
+    /// Whenever `stdin`, `stdin_base64`, or `env` is present on the request, only exact
     /// known-safe compile-time diagnostics pass through; any unrecognized text is replaced
     /// completely with `fallback` (zero peer bytes echoed). For `cp`, path-like diagnostics are
     /// replaced with `fallback` while preserving clean non-path messages.
@@ -358,7 +421,7 @@ impl ExecRedactor {
     }
 
     /// Returns a strictly static fallback for JSON decoding errors on sensitive `exec` or `cp`
-    /// responses so malformed fields can never echo `env` values or host paths.
+    /// responses so malformed fields can never echo `stdin`, `env`, or host paths.
     pub fn sanitize_decode_error(&self, text: &str, fallback: &str) -> String {
         if self.is_restricted() {
             return fallback.to_owned();
@@ -416,6 +479,9 @@ pub struct CpRequest {
     pub folder: String,
     pub host_path: String,
     pub guest_path: String,
+    /// Copy a directory tree recursively instead of a single file (defaults to false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// How long to wait for the agent of a machine that is starting, before `timeout_ms` begins to count.
@@ -429,6 +495,12 @@ pub struct CpResponse {
     pub error: Option<ExecErrorKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Number of regular files copied (0 for an empty directory; omitted by peers that only report `bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// Relative names of entries that were skipped, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[cfg(test)]
@@ -438,7 +510,7 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn exec_request_debug_redacts_env_values_and_keeps_keys() {
+    fn exec_request_debug_redacts_env_values_and_stdin_and_keeps_keys() {
         let mut env = BTreeMap::new();
         env.insert("API_TOKEN".into(), "super-secret-token-value".into());
         env.insert("EMPTY".into(), String::new());
@@ -449,6 +521,8 @@ mod tests {
             env,
             admin: false,
             desktop: false,
+            stdin: Some("top-secret-stdin-text".into()),
+            stdin_base64: Some("c2VjcmV0LWJpbmFyeQ==".into()),
             timeout_ms: Some(5000),
             wait_ms: None,
         };
@@ -457,6 +531,8 @@ mod tests {
         assert!(dbg.contains("EMPTY"), "{dbg}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
         assert!(!dbg.contains("super-secret-token-value"), "{dbg}");
+        assert!(!dbg.contains("top-secret-stdin-text"), "{dbg}");
+        assert!(!dbg.contains("c2VjcmV0LWJpbmFyeQ=="), "{dbg}");
     }
 
     #[test]
@@ -561,12 +637,39 @@ mod tests {
     }
 
     #[test]
-    fn cp_response_ignores_unknown_fields_and_folder_summary_has_no_path() {
+    fn cp_response_round_trips_files_skipped_and_ignores_unknown_fields() {
         let parsed: CpResponse =
             serde_json::from_str(r#"{"bytes":1024,"error":null,"files":1,"future":true}"#).unwrap();
         assert_eq!(parsed.bytes, 1024);
         assert_eq!(parsed.error, None);
         assert_eq!(parsed.message, None);
+        assert_eq!(parsed.files, Some(1));
+        assert!(parsed.skipped.is_empty());
+
+        let empty_dir: CpResponse =
+            serde_json::from_str(r#"{"bytes":0,"error":null,"files":0}"#).unwrap();
+        assert_eq!(empty_dir.bytes, 0);
+        assert_eq!(empty_dir.files, Some(0));
+        let empty_dir_json = serde_json::to_value(&empty_dir).unwrap();
+        assert_eq!(empty_dir_json["files"], 0);
+        assert!(empty_dir_json.get("skipped").is_none());
+
+        let with_skipped: CpResponse =
+            serde_json::from_str(r#"{"bytes":10,"error":null,"files":1,"skipped":["bad.sock"]}"#)
+                .unwrap();
+        assert_eq!(with_skipped.skipped, vec!["bad.sock"]);
+
+        let cp_req_default = CpRequest {
+            direction: CpDirection::Upload,
+            folder: "in".into(),
+            host_path: "a.txt".into(),
+            guest_path: "/tmp/a.txt".into(),
+            recursive: false,
+            timeout_ms: None,
+            wait_ms: None,
+        };
+        let cp_req_val = serde_json::to_value(&cp_req_default).unwrap();
+        assert!(cp_req_val.get("recursive").is_none(), "{cp_req_val}");
 
         let schema = serde_json::to_value(schema_for!(McpFolderSummary)).unwrap();
         let props = schema["properties"].as_object().unwrap();
@@ -575,31 +678,102 @@ mod tests {
         assert!(props.contains_key("name"));
         assert!(props.contains_key("mode"));
         assert!(!props.contains_key("path"));
+
+        let exec_req_schema = serde_json::to_value(schema_for!(ExecRequest)).unwrap();
+        let exec_props = exec_req_schema["properties"].as_object().unwrap();
+        assert!(exec_props.contains_key("stdin"));
+        assert!(exec_props.contains_key("stdin_base64"));
+
+        let cp_req_schema = serde_json::to_value(schema_for!(CpRequest)).unwrap();
+        let cp_props = cp_req_schema["properties"].as_object().unwrap();
+        assert!(cp_props.contains_key("recursive"));
+
+        let cp_resp_schema = serde_json::to_value(schema_for!(CpResponse)).unwrap();
+        let cp_resp_props = cp_resp_schema["properties"].as_object().unwrap();
+        assert!(cp_resp_props.contains_key("files"));
+        assert!(cp_resp_props.contains_key("skipped"));
     }
 
     #[test]
-    fn timeout_defaults_and_limits_match_contract() {
+    fn timeout_and_stdin_limits_match_contract() {
         assert_eq!(DEFAULT_EXEC_TIMEOUT_MS, 600_000);
         assert_eq!(MAX_EXEC_TIMEOUT_MS, 600_000);
         assert_eq!(DEFAULT_CP_TIMEOUT_MS, 120_000);
+        assert_eq!(MAX_EXEC_STDIN_BYTES, 128 * 1024);
+        assert_eq!(MAX_EXEC_STDIN_BASE64_BYTES, 174_764);
     }
 
     #[test]
-    fn exec_redactor_returns_static_diagnostics_when_env_present_and_keeps_known_safe_ones() {
-        let known_safe = "The time was up before the command was sent, so nothing was started.";
+    fn exec_redactor_returns_static_diagnostics_when_stdin_present_and_keeps_known_safe_ones() {
+        // Any arbitrary untrusted peer text when stdin is present becomes a static diagnostic
+        // (zero bytes echoed: short 1/2-byte, multiline, 12-byte prefix, Unicode \u00e9, etc.).
+        for (stdin, peer_msg, forbidden) in [
+            ("A42Z\nother", "mock: A42Z", "A42Z"),
+            ("Z", "fooZbar", "Z"),
+            ("xy", "failed with xy and eHk=", "xy"),
+            ("é", r#"escaped: \u00e9"#, r"\u00e9"),
+            ("line1\nline2\nline3", "preview: line1\nline2", "line2"),
+            (
+                "TWELVEBYTES_plus_more_data",
+                "short prefix: TWELVEBYTES_",
+                "TWELVEBYTES_",
+            ),
+        ] {
+            let r = ExecRedactor::from_parts(&BTreeMap::new(), Some(stdin), None);
+            let out = r.sanitize_peer_error(peer_msg, "peer failed (<redacted>)");
+            assert_eq!(out, "peer failed (<redacted>)");
+            assert!(!out.contains(forbidden), "{out}");
+        }
+
+        // Known-safe static upgrade/refusal messages pass through verbatim.
+        let r = ExecRedactor::from_parts(&BTreeMap::new(), Some("secret"), None);
+        let older_guest = "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest. If it has the newest, shut the machine down and start it again.";
+        assert_eq!(r.sanitize_peer_error(older_guest, "fallback"), older_guest);
+        assert_eq!(
+            r.sanitize_peer_error("Work isn't on agent.sock, which exec stdin requires, so update Guesthouse Tools in the guest and restart the machine.", "fallback"),
+            V1_AGENT_SOCK_STDIN_STATIC
+        );
+
+        // ExecResponse.message uses static diagnostic while stdout/stderr/error stay intact.
+        let mut resp = ExecResponse {
+            exit_code: None,
+            error: Some(ExecErrorKind::StartFailed),
+            duration_ms: 5,
+            stdout: "echoed xy".into(),
+            stderr: "err xy".into(),
+            truncated: false,
+            message: Some("peer failed on xy and eHk=".into()),
+            killed_children: false,
+        };
+        let r_xy = ExecRedactor::from_parts(&BTreeMap::new(), Some("xy"), None);
+        r_xy.redact_exec_response(&mut resp);
+        assert_eq!(resp.stdout, "echoed xy");
+        assert_eq!(resp.stderr, "err xy");
+        assert_eq!(resp.error, Some(ExecErrorKind::StartFailed));
+        assert_eq!(
+            resp.message.as_deref(),
+            Some("command could not be started (<redacted>)")
+        );
+
+        // Without stdin, env values (including 1-2 byte, multiline, or partial prefixes) also
+        // suppress arbitrary untrusted peer diagnostics while keeping known-safe sentences intact.
         for (env_val, peer_msg, forbidden) in [
             ("qZ", "value [qZ] was refused", "qZ"),
             ("Z", "fooZbar", "Z"),
             ("L1_SECRET\nL2_SECRET", "mock: L1_SECRET", "L1_SECRET"),
             ("FAKE_TOK_123456789", "truncated: FAKE_TOK_123", "FAKE_TOK"),
         ] {
-            let r_env = ExecRedactor::from_env(&BTreeMap::from([("TOK".into(), env_val.into())]));
+            let r_env = ExecRedactor::from_parts(
+                &BTreeMap::from([("TOK".into(), env_val.into())]),
+                None,
+                None,
+            );
             let out = r_env.redact_diagnostic(peer_msg);
             assert_eq!(out, REDACTED_DIAGNOSTIC);
             assert!(!out.contains(forbidden), "{out}");
             assert_eq!(
-                r_env.sanitize_peer_error(known_safe, "fallback"),
-                known_safe
+                r_env.sanitize_peer_error(older_guest, "fallback"),
+                older_guest
             );
 
             let mut env_resp = ExecResponse {
@@ -621,7 +795,7 @@ mod tests {
             );
         }
 
-        // With no env secrets, peer diagnostics pass through unchanged.
+        // With neither stdin nor env, peer diagnostics pass through unchanged.
         let r_plain = ExecRedactor::empty();
         assert_eq!(r_plain.redact_diagnostic("plain error"), "plain error");
     }
@@ -690,16 +864,19 @@ mod tests {
             assert_eq!(r.sanitize_peer_error(input, "fallback"), expected);
         }
 
-        // CpResponse.message with host path is replaced while bytes/error stay intact.
+        // CpResponse.message with host path is replaced while bytes/files/error stay intact.
         let mut resp = CpResponse {
             bytes: 0,
             error: Some(ExecErrorKind::StartFailed),
             message: Some(
                 "could not read /srv/PrivateReviewHostA/rw/sub/lost: Permission denied".into(),
             ),
+            files: Some(0),
+            skipped: Vec::new(),
         };
         sanitize_cp_response(&mut resp);
         assert_eq!(resp.bytes, 0);
+        assert_eq!(resp.files, Some(0));
         assert_eq!(resp.error, Some(ExecErrorKind::StartFailed));
         assert_eq!(
             resp.message.as_deref(),

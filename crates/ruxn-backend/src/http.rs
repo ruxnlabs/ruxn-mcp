@@ -7,16 +7,17 @@ use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, Method, Response, StatusCode};
 use ruxn_api::{
-    ApiErrorBody, CapabilitiesResponse, ClipboardRequest, CpRequest, CpResponse,
-    CreateSnapshotRequest, CreateTargetRequest, DEFAULT_CP_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
-    ExecRedactor, ExecRequest, ExecResponse, GpuShareResponse, HEADER_CAPTURE_US,
-    HEADER_DISPLAY_HEIGHT, HEADER_DISPLAY_WIDTH, HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY,
-    ImageFormat, InputRequest, InputResponse, MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse,
-    ResizeRequest, ResizeResponse, ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest,
-    StreamTokenRequest, StreamTokenResponse, Target, sanitize_cp_response, scrub_explicit_secrets,
-    validate_clipboard_request, validate_cp_request, validate_exec_request, validate_identifier,
-    validate_input_request, validate_resize_request, validate_screenshot_params,
-    validate_snapshot_request, validate_step_request,
+    ApiErrorBody, CAPABILITY_CP_RECURSIVE, CAPABILITY_EXEC_STDIN, CapabilitiesResponse,
+    ClipboardRequest, CpRequest, CpResponse, CreateSnapshotRequest, CreateTargetRequest,
+    DEFAULT_CP_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS, ExecRedactor, ExecRequest, ExecResponse,
+    GpuShareResponse, HEADER_CAPTURE_US, HEADER_DISPLAY_HEIGHT, HEADER_DISPLAY_WIDTH,
+    HEADER_FRAME_NUMBER, HEADER_IDEMPOTENCY_KEY, ImageFormat, InputRequest, InputResponse,
+    MAX_SCREENSHOT_BYTES, PowerAction, PowerResponse, ResizeRequest, ResizeResponse,
+    ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest,
+    StreamTokenResponse, Target, sanitize_cp_response, scrub_explicit_secrets,
+    validate_clipboard_request, validate_cp_request, validate_cp_response, validate_exec_request,
+    validate_identifier, validate_input_request, validate_resize_request,
+    validate_screenshot_params, validate_snapshot_request, validate_step_request,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,36 @@ fn agent_http_timeout(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms).saturating_add(AGENT_HTTP_TIMEOUT_GRACE)
 }
 
+/// Deducts time spent in pre-flight capability discovery from `wait_ms` (first) and `timeout_ms`
+/// (second). Returns `None` once the combined budget has expired so dispatch is refused.
+fn consume_deadline_budget(
+    timeout_ms: &mut Option<u64>,
+    default_timeout_ms: u64,
+    wait_ms: &mut Option<u64>,
+    elapsed_ms: u64,
+) -> Option<u64> {
+    let mut rem_timeout = timeout_ms.unwrap_or(default_timeout_ms);
+    if elapsed_ms == 0 {
+        return Some(rem_timeout.saturating_add(wait_ms.unwrap_or(0)));
+    }
+    let mut spent = elapsed_ms;
+    if let Some(w) = *wait_ms {
+        if spent < w {
+            *wait_ms = Some(w - spent);
+            spent = 0;
+        } else {
+            spent -= w;
+            *wait_ms = None;
+        }
+    }
+    if spent >= rem_timeout {
+        return None;
+    }
+    rem_timeout -= spent;
+    *timeout_ms = Some(rem_timeout);
+    Some(rem_timeout.saturating_add(wait_ms.unwrap_or(0)))
+}
+
 pub struct HttpFleetBackend {
     base_url: String,
     api_key: Option<String>,
@@ -47,6 +78,7 @@ struct JsonCallOptions<'a> {
     timeout: Option<Duration>,
     max_body_bytes: usize,
     redactor: &'a ExecRedactor,
+    pre_send_deadline: Option<(tokio::time::Instant, &'static str)>,
 }
 
 impl fmt::Debug for HttpFleetBackend {
@@ -145,6 +177,11 @@ impl HttpFleetBackend {
             })?;
             req = req.header(CONTENT_TYPE, "application/json").body(encoded);
         }
+        if let Some((deadline, expired_msg)) = opts.pre_send_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            return Err(BackendError::Timeout(expired_msg.into()));
+        }
         let resp = req.send().await.map_err(|e| {
             let fallback = match (opts.redactor.is_path_redacted(), e.is_timeout()) {
                 (true, true) => "http request timed out during copy (<redacted>)",
@@ -177,6 +214,54 @@ impl HttpFleetBackend {
         })
     }
 
+    /// Ensures the remote fleet advertises `feature` via `GET /v1/capabilities` before dispatching
+    /// requests carrying fields an older fleet server would silently ignore, bounded by the
+    /// caller's remaining call-start deadline budget.
+    async fn require_fleet_feature(
+        &self,
+        feature: &str,
+        verb: &str,
+        budget: Duration,
+        expired_msg: &'static str,
+        redactor: &ExecRedactor,
+    ) -> BackendResult<()> {
+        let cap_timeout = budget.min(Duration::from_secs(60));
+        if cap_timeout.is_zero() {
+            return Err(BackendError::Timeout(expired_msg.into()));
+        }
+        let fut = self.json_call_with_options::<(), _>(
+            Method::GET,
+            "/v1/capabilities",
+            None,
+            JsonCallOptions {
+                idempotent: false,
+                allow_redirects: false,
+                timeout: Some(cap_timeout),
+                max_body_bytes: MAX_JSON_RESPONSE_BYTES,
+                redactor,
+                pre_send_deadline: None,
+            },
+        );
+        let caps: CapabilitiesResponse = match tokio::time::timeout(cap_timeout, fut).await {
+            Ok(Ok(c)) => c,
+            Err(_) | Ok(Err(BackendError::Timeout(_))) => {
+                return Err(BackendError::Timeout(expired_msg.into()));
+            }
+            Ok(Err(BackendError::NotFound(_))) | Ok(Err(BackendError::NotSupported(_))) => {
+                return Err(BackendError::NotSupported(format!(
+                    "remote fleet backend does not advertise '{feature}' support, so nothing was {verb}; upgrade the fleet server"
+                )));
+            }
+            Ok(Err(e)) => return Err(e),
+        };
+        if !caps.features.iter().any(|f| f == feature) {
+            return Err(BackendError::NotSupported(format!(
+                "remote fleet backend does not advertise '{feature}' support, so nothing was {verb}; upgrade the fleet server"
+            )));
+        }
+        Ok(())
+    }
+
     async fn json_call<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -195,6 +280,7 @@ impl HttpFleetBackend {
                 timeout: None,
                 max_body_bytes: MAX_JSON_RESPONSE_BYTES,
                 redactor: &empty,
+                pre_send_deadline: None,
             },
         )
         .await
@@ -218,6 +304,7 @@ impl HttpFleetBackend {
                 timeout: None,
                 max_body_bytes: MAX_FLEET_JSON_RESPONSE_BYTES,
                 redactor: &empty,
+                pre_send_deadline: None,
             },
         )
         .await
@@ -380,7 +467,7 @@ async fn map_error_status_redacted(
         return Err(BackendError::Timeout(timeout_msg.into()));
     }
     let msg = if redactor.is_restricted() {
-        // Never echo arbitrary HTTP error body bytes when env is present, or path-like
+        // Never echo arbitrary HTTP error body bytes when stdin/env is present, or path-like
         // peer diagnostics on cp; truncated/incomplete bodies always use static fallbacks.
         let fallback = if redactor.is_path_redacted() {
             match status {
@@ -675,15 +762,40 @@ impl Backend for HttpFleetBackend {
             .await
     }
 
-    async fn exec_target(&self, id: &str, req: ExecRequest) -> BackendResult<ExecResponse> {
+    async fn exec_target(&self, id: &str, mut req: ExecRequest) -> BackendResult<ExecResponse> {
         validate_identifier("target", id)?;
         validate_exec_request(&req)?;
-        let budget_ms = req
+        let started = tokio::time::Instant::now();
+        let initial_budget_ms = req
             .timeout_ms
             .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
             .saturating_add(req.wait_ms.unwrap_or(0));
+        let deadline = started + Duration::from_millis(initial_budget_ms);
         let redactor = ExecRedactor::from_request(&req);
-        let timeout = agent_http_timeout(budget_ms);
+        let (remaining_budget_ms, pre_send_deadline) = if req.has_stdin() {
+            const EXPIRED: &str =
+                "The time was up before the command was sent, so nothing was started.";
+            self.require_fleet_feature(
+                CAPABILITY_EXEC_STDIN,
+                "run",
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                EXPIRED,
+                &redactor,
+            )
+            .await?;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let rem = consume_deadline_budget(
+                &mut req.timeout_ms,
+                DEFAULT_EXEC_TIMEOUT_MS,
+                &mut req.wait_ms,
+                elapsed_ms,
+            )
+            .ok_or_else(|| BackendError::Timeout(EXPIRED.into()))?;
+            (rem, Some((deadline, EXPIRED)))
+        } else {
+            (initial_budget_ms, None)
+        };
+        let timeout = agent_http_timeout(remaining_budget_ms);
         let resp: ExecResponse = self
             .json_call_with_options(
                 Method::POST,
@@ -695,21 +807,47 @@ impl Backend for HttpFleetBackend {
                     timeout: Some(timeout),
                     max_body_bytes: EXEC_CP_MAX_RESPONSE_BYTES,
                     redactor: &redactor,
+                    pre_send_deadline,
                 },
             )
             .await?;
         Ok(normalize_exec_response_for(resp, &redactor))
     }
 
-    async fn cp_target(&self, id: &str, req: CpRequest) -> BackendResult<CpResponse> {
+    async fn cp_target(&self, id: &str, mut req: CpRequest) -> BackendResult<CpResponse> {
         validate_identifier("target", id)?;
         validate_cp_request(&req)?;
-        let budget_ms = req
+        let started = tokio::time::Instant::now();
+        let initial_budget_ms = req
             .timeout_ms
             .unwrap_or(DEFAULT_CP_TIMEOUT_MS)
             .saturating_add(req.wait_ms.unwrap_or(0));
+        let deadline = started + Duration::from_millis(initial_budget_ms);
         let cp_redactor = ExecRedactor::for_cp();
-        let timeout = agent_http_timeout(budget_ms);
+        let (remaining_budget_ms, pre_send_deadline) = if req.recursive {
+            const EXPIRED: &str =
+                "The time was up before the copy was sent, so nothing was started.";
+            self.require_fleet_feature(
+                CAPABILITY_CP_RECURSIVE,
+                "copied",
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                EXPIRED,
+                &cp_redactor,
+            )
+            .await?;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let rem = consume_deadline_budget(
+                &mut req.timeout_ms,
+                DEFAULT_CP_TIMEOUT_MS,
+                &mut req.wait_ms,
+                elapsed_ms,
+            )
+            .ok_or_else(|| BackendError::Timeout(EXPIRED.into()))?;
+            (rem, Some((deadline, EXPIRED)))
+        } else {
+            (initial_budget_ms, None)
+        };
+        let timeout = agent_http_timeout(remaining_budget_ms);
         let mut resp: CpResponse = self
             .json_call_with_options(
                 Method::POST,
@@ -721,9 +859,11 @@ impl Backend for HttpFleetBackend {
                     timeout: Some(timeout),
                     max_body_bytes: EXEC_CP_MAX_RESPONSE_BYTES,
                     redactor: &cp_redactor,
+                    pre_send_deadline,
                 },
             )
             .await?;
+        validate_cp_response(&resp).map_err(|e| BackendError::Transport(e.to_string()))?;
         sanitize_cp_response(&mut resp);
         Ok(resp)
     }

@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ruxn_api::{
-    CapabilitiesResponse, ClipboardRequest, CpDirection, CpRequest, CpResponse,
-    CreateSnapshotRequest, CreateTargetRequest, ExecRequest, ExecResponse, GpuShareResponse,
-    InputRequest, InputResponse, PowerAction, PowerResponse, ScreenshotData, ScreenshotParams,
-    SnapshotInfo, StepRequest, StreamTokenRequest, StreamTokenResponse, Target,
-    validate_clipboard_request, validate_cp_request, validate_exec_request, validate_identifier,
-    validate_input_request, validate_resize_request, validate_screenshot_params,
-    validate_snapshot_request, validate_step_request,
+    CAPABILITY_CP_RECURSIVE, CAPABILITY_EXEC_STDIN, CapabilitiesResponse, ClipboardRequest,
+    CpDirection, CpRequest, CpResponse, CreateSnapshotRequest, CreateTargetRequest, ExecRequest,
+    ExecResponse, GpuShareResponse, InputRequest, InputResponse, PowerAction, PowerResponse,
+    ScreenshotData, ScreenshotParams, SnapshotInfo, StepRequest, StreamTokenRequest,
+    StreamTokenResponse, Target, validate_clipboard_request, validate_cp_request,
+    validate_exec_request, validate_identifier, validate_input_request, validate_resize_request,
+    validate_screenshot_params, validate_snapshot_request, validate_step_request,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -367,7 +367,12 @@ impl Backend for LocalBackend {
             ]);
         }
         if self.guesthouse.has_lifecycle() {
-            features.extend(["exec".to_owned(), "cp".to_owned()]);
+            features.extend([
+                "exec".to_owned(),
+                CAPABILITY_EXEC_STDIN.to_owned(),
+                "cp".to_owned(),
+                CAPABILITY_CP_RECURSIVE.to_owned(),
+            ]);
         }
         if self.pool.ctl_bin().is_some() {
             for cap in ["observe", "input", "resize", "clipboard", "stream_token"] {

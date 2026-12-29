@@ -1056,6 +1056,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "ruxn-api"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "schemars",
  "serde",
  "serde_json",

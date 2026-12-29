@@ -4,9 +4,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::Engine;
 use ruxn_api::{
     CpDirection, CpRequest, CpResponse, DEFAULT_CP_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
-    ExecRedactor, ExecRequest, ExecResponse, MCP_STREAM_LIMIT,
+    ExecRedactor, ExecRequest, ExecResponse, MCP_STREAM_LIMIT, decode_exec_stdin,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -59,6 +60,10 @@ pub async fn run_exec_with_grace(
     outer_grace: Duration,
     cancel_grace: Duration,
 ) -> BackendResult<ExecResponse> {
+    let stdin_bytes = decode_exec_stdin(req)?;
+    let stdin_b64 = stdin_bytes
+        .as_deref()
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
     let mut payload = json!({
         "op": "exec",
@@ -78,6 +83,10 @@ pub async fn run_exec_with_grace(
     if let Some(wait_ms) = req.wait_ms {
         payload["wait_ms"] = json!(wait_ms);
         asked_new.push("wait_ms");
+    }
+    if let Some(encoded) = stdin_b64.as_deref() {
+        payload["stdin_base64"] = json!(encoded);
+        asked_new.push("stdin");
     }
     let redactor = ExecRedactor::from_request(req);
     let resp: ExecResponse = run_agent_call(
@@ -122,6 +131,10 @@ pub async fn run_cp_with_grace(
         "timeout_ms": timeout_ms,
     });
     let mut asked_new: Vec<&str> = Vec::new();
+    if req.recursive {
+        payload["recursive"] = json!(true);
+        asked_new.push("recursive");
+    }
     if let Some(wait_ms) = req.wait_ms {
         payload["wait_ms"] = json!(wait_ms);
         asked_new.push("wait_ms");
@@ -138,6 +151,7 @@ pub async fn run_cp_with_grace(
     )
     .await
     .map_err(|e| too_old_for(e, &asked_new, "copied"))?;
+    ruxn_api::validate_cp_response(&resp).map_err(|e| BackendError::Transport(e.to_string()))?;
     ruxn_api::sanitize_cp_response(&mut resp);
     Ok(resp)
 }
@@ -1051,10 +1065,11 @@ mod tests {
     #[test]
     fn maps_all_agent_error_codes_and_redacts_secrets() {
         let secret = "s3cr3t-token-val";
-        let redactor = ExecRedactor::from_env(&std::collections::BTreeMap::from([(
-            "TOK".into(),
-            secret.into(),
-        )]));
+        let redactor = ExecRedactor::from_parts(
+            &std::collections::BTreeMap::from([("TOK".into(), secret.into())]),
+            None,
+            None,
+        );
         let cases = [
             ("permission_denied", "forbidden"),
             ("invalid_argument", "invalid input"),
@@ -1232,10 +1247,8 @@ mod tests {
         let cp_trunc_text = cp_trunc.to_string();
         assert!(cp_trunc_text.contains("<redacted>"), "{cp_trunc_text}");
         assert!(cp_trunc_text.contains(IN_THE_LOG), "{cp_trunc_text}");
-        let secret_redactor = ExecRedactor::from_env(&std::collections::BTreeMap::from([(
-            "TOK".into(),
-            "secret".into(),
-        )]));
+        let secret_redactor =
+            ExecRedactor::from_parts(&std::collections::BTreeMap::new(), Some("secret"), None);
         let secret_trunc = classify_empty_stdout("huge stderr...", true, &secret_redactor);
         let secret_trunc_text = secret_trunc.to_string();
         assert!(

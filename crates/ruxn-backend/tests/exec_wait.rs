@@ -22,6 +22,8 @@ fn wide_exec(desktop: bool, timeout_ms: u64, wait_ms: Option<u64>) -> ExecReques
         env: Default::default(),
         admin: false,
         desktop,
+        stdin: None,
+        stdin_base64: None,
         timeout_ms: Some(timeout_ms),
         wait_ms,
     }
@@ -33,6 +35,7 @@ fn an_upload(wait_ms: Option<u64>) -> CpRequest {
         folder: "in".into(),
         host_path: "a.txt".into(),
         guest_path: "/tmp/a.txt".into(),
+        recursive: false,
         timeout_ms: Some(5000),
         wait_ms,
     }

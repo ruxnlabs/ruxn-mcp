@@ -355,6 +355,8 @@ async fn post_cp(
         bytes: 2048,
         error: None,
         message: None,
+        files: Some(1),
+        skipped: Vec::new(),
     })
     .into_response()
 }
@@ -544,6 +546,8 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
                 env: Default::default(),
                 admin: false,
                 desktop: false,
+                stdin: None,
+                stdin_base64: None,
                 timeout_ms: Some(10_000),
                 wait_ms: None,
             },
@@ -566,6 +570,8 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
                 env,
                 admin: false,
                 desktop: false,
+                stdin: None,
+                stdin_base64: None,
                 timeout_ms: Some(10_000),
                 wait_ms: None,
             },
@@ -586,6 +592,7 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
                 folder: "in".into(),
                 host_path: "a.bin".into(),
                 guest_path: "/tmp/a.bin".into(),
+                recursive: false,
                 timeout_ms: Some(10_000),
                 wait_ms: None,
             },
@@ -602,6 +609,7 @@ async fn http_fleet_backend_covers_all_v1_endpoints() {
                 folder: "out".into(),
                 host_path: "b.bin".into(),
                 guest_path: "/tmp/b.bin".into(),
+                recursive: false,
                 timeout_ms: Some(10_000),
                 wait_ms: None,
             },
@@ -695,6 +703,8 @@ async fn http_exec_and_cp_do_not_follow_307_redirects() {
                     bytes: 1,
                     error: None,
                     message: None,
+                    files: None,
+                    skipped: Vec::new(),
                 })
             }
         }
@@ -724,6 +734,8 @@ async fn http_exec_and_cp_do_not_follow_307_redirects() {
                 env: Default::default(),
                 admin: false,
                 desktop: false,
+                stdin: None,
+                stdin_base64: None,
                 timeout_ms: Some(5000),
                 wait_ms: None,
             },
@@ -746,6 +758,7 @@ async fn http_exec_and_cp_do_not_follow_307_redirects() {
                 folder: "in".into(),
                 host_path: "a.bin".into(),
                 guest_path: "/tmp/a.bin".into(),
+                recursive: false,
                 timeout_ms: Some(5000),
                 wait_ms: None,
             },
@@ -889,6 +902,8 @@ async fn http_exec_allows_two_32kib_escaped_streams_and_rejects_over_512kib() {
         env: Default::default(),
         admin: false,
         desktop: false,
+        stdin: None,
+        stdin_base64: None,
         timeout_ms: Some(5000),
         wait_ms: None,
     };

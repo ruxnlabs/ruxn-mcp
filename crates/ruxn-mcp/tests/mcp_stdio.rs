@@ -176,6 +176,8 @@ impl Backend for StubBackend {
             },
             error: None,
             message: None,
+            files: Some(if req.recursive { 2 } else { 1 }),
+            skipped: Vec::new(),
         })
     }
 
