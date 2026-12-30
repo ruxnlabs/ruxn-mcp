@@ -6,8 +6,9 @@ use base64::Engine;
 use ruxn_api::{
     ClipboardRequest, CoordSpace, CpDirection, CpRequest, CreateSnapshotRequest,
     CreateTargetRequest, ExecRedactor, ExecRequest, ImageFormat, InputAction, InputRequest,
-    LensEventSource, LensReportRequest, LensTimelineRequest, PowerAction, ResizeRequest,
-    ScreenshotData, ScreenshotParams, StepRequest, StreamMode, StreamTokenRequest,
+    LensEventSource, LensReportRequest, LensTimelineRequest, MAX_MCP_TOOL_RESPONSE_BYTES,
+    PowerAction, ResizeRequest, ScreenshotData, ScreenshotParams, StepRequest, StreamMode,
+    StreamTokenRequest, cap_cp_response_for_mcp, cap_exec_response_for_mcp,
     sanitize_diagnostic_text, scrub_env_api_key,
 };
 use ruxn_backend::{Backend, BackendError};
@@ -26,6 +27,16 @@ impl ToolResult {
             content: vec![json!({
                 "type": "text",
                 "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+            })],
+            is_error: false,
+        }
+    }
+
+    pub(crate) fn compact_json(v: Value) -> Self {
+        Self {
+            content: vec![json!({
+                "type": "text",
+                "text": serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
             })],
             is_error: false,
         }
@@ -339,7 +350,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "exec",
-            "Run a command directly in a running VM via the guest agent (no shell; pass command and args separately). Requires allow-mcp-exec on the VM (and allow-mcp-admin when admin is true). Stdout and stderr are each capped at 32 KiB (truncated=true when cut). Pass optional stdin (UTF-8 text) or stdin_base64 (standard base64 for binary data), mutually exclusive, up to 128 KiB decoded; when omitted, stdin is closed immediately (EOF). Never pass host file paths as stdin. Default timeout is 600000 ms (max 600000 ms). A command can be given a shorter timeout_ms. Without wait_ms the time includes the wait for the guest's agent, and the message of a timeout says so when nothing was started. Set desktop to true for a program that opens a window or talks to the desktop. Set wait_ms (max 600000) after starting a VM to wait until it answers.",
+            "Run a command directly in a running VM via the guest agent (no shell; pass command and args separately). Requires allow-mcp-exec on the VM (and allow-mcp-admin when admin is true). Stdout and stderr are each capped at 32 KiB, and the compact MCP response is bounded at 40000 bytes (keeping head and tail with truncated=true when cut). Pass optional stdin (UTF-8 text) or stdin_base64 (standard base64 for binary data), mutually exclusive, up to 128 KiB decoded; when omitted, stdin is closed immediately (EOF). Never pass host file paths as stdin. Default timeout is 600000 ms (max 600000 ms). A command can be given a shorter timeout_ms. Without wait_ms the time includes the wait for the guest's agent, and the message of a timeout says so when nothing was started. Set desktop to true for a program that opens a window or talks to the desktop. Set wait_ms (max 600000) after starting a VM to wait until it answers.",
             schema_json::<ExecArgs>(),
         ),
         tool_def(
@@ -373,7 +384,7 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
         "list_targets" => backend
             .list_targets()
             .await
-            .map(|t| ToolResult::text(json!({ "targets": t }))),
+            .map(|t| ToolResult::compact_json(json!({ "targets": t }))),
         "create_throwaway" => {
             let a: CreateThrowawayArgs = match parse_args(args) {
                 Ok(v) => v,
@@ -416,7 +427,7 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                 SnapshotOp::List => backend
                     .list_snapshots(&a.target_id)
                     .await
-                    .map(|snaps| ToolResult::text(json!({ "snapshots": snaps }))),
+                    .map(|snaps| ToolResult::compact_json(json!({ "snapshots": snaps }))),
                 SnapshotOp::Create => {
                     let Some(snap_name) = a.name else {
                         return ToolResult::err("snapshot_target create requires 'name'");
@@ -424,7 +435,7 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                     backend
                         .create_snapshot(&a.target_id, CreateSnapshotRequest { name: snap_name })
                         .await
-                        .map(|s| ToolResult::text(json!(s)))
+                        .map(|s| ToolResult::compact_json(json!(s)))
                 }
                 SnapshotOp::Restore => {
                     let Some(snap_name) = a.name else {
@@ -433,7 +444,7 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                     backend
                         .restore_snapshot(&a.target_id, &snap_name)
                         .await
-                        .map(|()| ToolResult::text(json!({ "restored": snap_name })))
+                        .map(|()| ToolResult::compact_json(json!({ "restored": snap_name })))
                 }
             }
         }
@@ -540,7 +551,7 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
         "gpu_share" => backend
             .gpu_share()
             .await
-            .map(|g| ToolResult::text(json!(g))),
+            .map(|g| ToolResult::compact_json(json!(g))),
         "exec" => {
             let a: ExecArgs = match parse_exec_args(args) {
                 Ok(v) => v,
@@ -562,7 +573,8 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
             return match backend.exec_target(&a.target_id, exec_req).await {
                 Ok(mut r) => {
                     redactor.redact_exec_response(&mut r);
-                    ToolResult::text(json!(r))
+                    cap_exec_response_for_mcp(&mut r, MAX_MCP_TOOL_RESPONSE_BYTES);
+                    ToolResult::compact_json(json!(r))
                 }
                 Err(e) => ToolResult::err(sanitize_exec_error(&e, &redactor)),
             };
@@ -592,7 +604,8 @@ pub async fn call_tool(backend: &dyn Backend, name: &str, args: Value) -> ToolRe
                         return ToolResult::err(format!("transport error: {e}"));
                     }
                     ruxn_api::sanitize_cp_response(&mut r);
-                    ToolResult::text(json!(r))
+                    cap_cp_response_for_mcp(&mut r, MAX_MCP_TOOL_RESPONSE_BYTES);
+                    ToolResult::compact_json(json!(r))
                 }
                 Err(e) => ToolResult::err(sanitize_cp_error(&e)),
             };

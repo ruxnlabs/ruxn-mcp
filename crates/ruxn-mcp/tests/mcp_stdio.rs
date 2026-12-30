@@ -157,6 +157,19 @@ impl Backend for StubBackend {
             let secret = req.env.values().next().cloned().unwrap_or_default();
             return Err(BackendError::Provider(format!("boom {secret}")));
         }
+        if id == "max-exec" {
+            let limit = ruxn_api::MCP_STREAM_LIMIT;
+            return Ok(ExecResponse {
+                exit_code: Some(1),
+                error: Some(ruxn_api::ExecErrorKind::Timeout),
+                duration_ms: 600_000,
+                stdout: format!("HEAD_OUT\n{}\nTAIL_OUT", "\u{0001}".repeat(limit - 20)),
+                stderr: format!("HEAD_ERR\n{}\nTAIL_ERR", "\"\\\n".repeat((limit - 20) / 3)),
+                truncated: false,
+                message: Some(format!("MSG_HEAD {} MSG_TAIL", "\u{0007}".repeat(4_000))),
+                killed_children: true,
+            });
+        }
         Ok(ExecResponse {
             exit_code: Some(0),
             error: None,
@@ -174,6 +187,18 @@ impl Backend for StubBackend {
             .lock()
             .unwrap()
             .push((id.to_owned(), req.clone()));
+        if id == "max-cp" {
+            return Ok(CpResponse {
+                bytes: 4096,
+                error: Some(ruxn_api::ExecErrorKind::StartFailed),
+                message: Some(format!("CP_HEAD {} CP_TAIL", "x".repeat(4_000))),
+                files: Some(12),
+                skipped: (0..500)
+                    .map(|i| format!("dir/skipped-{}-{i}.bin", "n".repeat(120)))
+                    .collect(),
+                skipped_total: None,
+            });
+        }
         Ok(CpResponse {
             bytes: match req.direction {
                 CpDirection::Upload => 123,
@@ -183,6 +208,7 @@ impl Backend for StubBackend {
             message: None,
             files: Some(if req.recursive { 2 } else { 1 }),
             skipped: Vec::new(),
+            skipped_total: None,
         })
     }
 
@@ -2291,4 +2317,116 @@ async fn stdio_stops_progress_notifications_after_cancel_for_exec_and_cp() {
     drop(client_in);
     stdio_task.await.unwrap().unwrap();
     assert!(out_lines.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn largest_exec_and_cp_mcp_responses_stay_within_40000_chars() {
+    let backend = Arc::new(StubBackend::default());
+    let server = McpServer::new(backend);
+    let max_bytes = ruxn_api::MAX_MCP_TOOL_RESPONSE_BYTES;
+
+    let exec_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "exec",
+            "arguments": {"target_id": "max-exec", "command": "/bin/sh"}
+        }
+    })
+    .to_string();
+    let exec_resp = server.handle_line(&exec_req).await.unwrap();
+    assert_eq!(exec_resp["result"]["isError"], false, "{exec_resp}");
+    let exec_text = exec_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !exec_text.contains('\n'),
+        "exec must emit compact single-line JSON"
+    );
+    assert!(
+        exec_text.len() <= max_bytes && exec_text.chars().count() <= max_bytes,
+        "max exec MCP payload exceeded cap: {} bytes / {} chars > {max_bytes}",
+        exec_text.len(),
+        exec_text.chars().count()
+    );
+    let exec_val: Value = serde_json::from_str(exec_text).unwrap();
+    assert_eq!(exec_val["truncated"], true);
+    let stdout = exec_val["stdout"].as_str().unwrap();
+    let stderr = exec_val["stderr"].as_str().unwrap();
+    assert!(stdout.starts_with("HEAD_OUT\n") && stdout.ends_with("\nTAIL_OUT"));
+    assert!(stdout.contains("truncated: omitted "));
+    assert!(stderr.starts_with("HEAD_ERR\n") && stderr.ends_with("\nTAIL_ERR"));
+    assert!(stderr.contains("truncated: omitted "));
+
+    let cp_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "cp",
+            "arguments": {
+                "target_id": "max-cp",
+                "direction": "upload",
+                "folder": "work",
+                "host_path": "a.bin",
+                "guest_path": "/tmp/a.bin"
+            }
+        }
+    })
+    .to_string();
+    let cp_resp = server.handle_line(&cp_req).await.unwrap();
+    assert_eq!(cp_resp["result"]["isError"], false, "{cp_resp}");
+    let cp_text = cp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !cp_text.contains('\n'),
+        "cp must emit compact single-line JSON"
+    );
+    assert!(
+        cp_text.len() <= max_bytes && cp_text.chars().count() <= max_bytes,
+        "max cp MCP payload exceeded cap: {} bytes / {} chars > {max_bytes}",
+        cp_text.len(),
+        cp_text.chars().count()
+    );
+    let cp_val: Value = serde_json::from_str(cp_text).unwrap();
+    assert_eq!(cp_val["bytes"], 4096);
+    assert_eq!(cp_val["skipped_total"], 500);
+    let skipped = cp_val["skipped"].as_array().unwrap();
+    assert!(
+        !skipped.is_empty() && skipped.len() <= ruxn_api::MAX_CP_SKIPPED_ENTRIES,
+        "skipped len={}",
+        skipped.len()
+    );
+    assert!(cp_val["message"].as_str().unwrap().starts_with("CP_HEAD "));
+    assert!(cp_val["message"].as_str().unwrap().ends_with(" CP_TAIL"));
+}
+
+#[tokio::test]
+async fn list_targets_snapshot_target_and_gpu_share_emit_compact_json() {
+    let backend = Arc::new(StubBackend::default());
+    let server = McpServer::new(backend);
+
+    for (id, name, args) in [
+        (10, "list_targets", serde_json::json!({})),
+        (
+            11,
+            "snapshot_target",
+            serde_json::json!({"target_id": "mini", "op": "list"}),
+        ),
+        (12, "gpu_share", serde_json::json!({})),
+    ] {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        })
+        .to_string();
+        let resp = server.handle_line(&req).await.unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{name}: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains('\n'),
+            "{name} must emit single-line compact JSON: {text}"
+        );
+        let _: Value = serde_json::from_str(text).expect("valid JSON");
+    }
 }

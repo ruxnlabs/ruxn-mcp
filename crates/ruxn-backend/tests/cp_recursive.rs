@@ -223,6 +223,7 @@ esac
                         message: None,
                         files: Some(3),
                         skipped: vec!["sub/one".into(), "two".into()],
+                        skipped_total: None,
                     }
                 );
                 let mut wanted = json!({
@@ -463,6 +464,7 @@ END
                     message: Some(message.into()),
                     files: Some(0),
                     skipped: Vec::new(),
+                    skipped_total: None,
                 }
             );
             assert_eq!(stand.started(), at + 1);
@@ -999,6 +1001,7 @@ mod http {
                         message: None,
                         files: Some(3),
                         skipped: vec!["sub/one".into()],
+                        skipped_total: None,
                     }
                 );
                 let (_, headers, mut body) = fleet.calls().pop().unwrap();

@@ -1653,6 +1653,7 @@ mod tests {
                 "@scope/lib/.git".into(),
                 "cafe\u{0301}/.git".into(),
             ],
+            skipped_total: None,
         };
         assert!(validate_cp_response(&valid).is_ok());
 

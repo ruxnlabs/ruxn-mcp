@@ -837,7 +837,11 @@ components:
           type: array
           items: { type: string }
           default: []
-          description: Relative names of entries that were skipped, if any.
+          description: Relative names of entries that were skipped, if any (capped at 50 entries in MCP responses).
+        skipped_total:
+          type: [integer, "null"]
+          minimum: 0
+          description: Total number of skipped entries when `skipped` was capped for MCP response bounds.
     LensEventSource:
       type: string
       enum: [host, guest]
